@@ -1,0 +1,8 @@
+{
+    "mod_name": "BetterChat",
+    "display_name": "聊天表情修复",
+    "version": "1.0.0",
+    "author": "CPY",
+    "description": "让聊天区显示 emoji：内置 Twemoji 彩色字体 + Noto Emoji 兜底作为聊天记录的字体回退，手机端没有系统 emoji 字体时也能看到彩色表情；只影响聊天区（含输入框），不改快捷发言/游戏本体/网络。需要游戏 0.70 及以上。",
+    "aux_script": "BetterChat.gd"
+}
