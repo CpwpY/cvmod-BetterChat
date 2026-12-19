@@ -19,7 +19,7 @@ const DANMAKU_LANES := 5
 const DANMAKU_LANE_TOP := 70.0
 const DANMAKU_LANE_HEIGHT := 42.0
 const DANMAKU_SPEED := 260.0
-const DANMAKU_ALPHA := 0.80
+const DANMAKU_ALPHA := 0.10
 const DANMAKU_MAX_ACTIVE := 24
 
 var _booted := false
@@ -367,7 +367,7 @@ func _make_danmaku_label(text: String, color: Color) -> Label:
 	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	l.add_theme_font_size_override("font_size", DANMAKU_FONT_SIZE)
 	l.add_theme_color_override("font_color", color)
-	l.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.85))
+	l.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.50))
 	l.add_theme_constant_override("outline_size", DANMAKU_OUTLINE_SIZE)
 	l.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	var base: Font = _chat_base_font
