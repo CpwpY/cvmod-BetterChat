@@ -31,7 +31,11 @@ var _line_edit: LineEdit
 var _hooked_box_id := 0
 var _poll_t := 0.0
 var _danmaku_mode := false
+var _danmaku_alpha := 0.10
 var _settings_check: CheckBox
+var _settings_alpha_row: HBoxContainer
+var _alpha_slider: HSlider
+var _alpha_label: Label
 var _chat_base_font: Font
 var _danmaku_layer: CanvasLayer
 var _danmaku_root: Control
@@ -69,7 +73,16 @@ func reset() -> void:
 			parent.remove_child(_settings_check)
 		_settings_check.queue_free()
 	_settings_check = null
+	if is_instance_valid(_settings_alpha_row):
+		var aparent = _settings_alpha_row.get_parent()
+		if aparent != null:
+			aparent.remove_child(_settings_alpha_row)
+		_settings_alpha_row.queue_free()
+	_settings_alpha_row = null
+	_alpha_slider = null
+	_alpha_label = null
 	_danmaku_mode = false
+	_danmaku_alpha = 0.10
 	_twemoji = null
 	_noto = null
 
@@ -91,6 +104,7 @@ func _process(delta: float) -> void:
 
 func _load_config() -> void:
 	_danmaku_mode = false
+	_danmaku_alpha = 0.10
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -101,13 +115,14 @@ func _load_config() -> void:
 	var data = JSON.parse_string(raw)
 	if data is Dictionary:
 		_danmaku_mode = bool(data.get("danmaku_mode", false))
+		_danmaku_alpha = clampf(float(data.get("danmaku_alpha", 0.10)), 0.05, 1.0)
 
 
 func _save_config() -> void:
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_string(JSON.stringify({"danmaku_mode": _danmaku_mode}, "\t"))
+	f.store_string(JSON.stringify({"danmaku_mode": _danmaku_mode, "danmaku_alpha": _danmaku_alpha}, "\t"))
 	f.close()
 
 
@@ -135,6 +150,31 @@ func _ensure_settings_control() -> void:
 	cb.toggled.connect(_set_danmaku_mode)
 	page.add_child(cb)
 	_settings_check = cb
+	var arow := HBoxContainer.new()
+	arow.name = "BetterChat_DanmakuAlphaRow"
+	arow.add_theme_constant_override("separation", 10)
+	page.add_child(arow)
+	_settings_alpha_row = arow
+	_alpha_label = Label.new()
+	_alpha_label.add_theme_font_size_override("font_size", 17)
+	_alpha_label.custom_minimum_size = Vector2(210, 0)
+	arow.add_child(_alpha_label)
+	_alpha_slider = HSlider.new()
+	_alpha_slider.min_value = 0.05
+	_alpha_slider.max_value = 1.0
+	_alpha_slider.step = 0.05
+	_alpha_slider.value = _danmaku_alpha
+	_alpha_slider.focus_mode = Control.FOCUS_NONE
+	_alpha_slider.custom_minimum_size = Vector2(260, 32)
+	_alpha_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_alpha_slider.value_changed.connect(_on_alpha_slider_changed)
+	arow.add_child(_alpha_slider)
+	var ahint := Label.new()
+	ahint.text = "0.05 最淡 ~ 1.00 完全不透明（默认 0.10）"
+	ahint.add_theme_font_size_override("font_size", 14)
+	ahint.modulate = Color(1, 1, 1, 0.6)
+	arow.add_child(ahint)
+	_on_alpha_slider_changed(_danmaku_alpha)
 
 
 func _set_danmaku_mode(on: bool) -> void:
@@ -144,6 +184,13 @@ func _set_danmaku_mode(on: bool) -> void:
 		_ensure_danmaku_layer()
 	else:
 		_clear_danmaku()
+
+
+func _on_alpha_slider_changed(v: float) -> void:
+	_danmaku_alpha = clampf(v, 0.05, 1.0)
+	if is_instance_valid(_alpha_label):
+		_alpha_label.text = "弹幕不透明度：%.2f" % _danmaku_alpha
+	_save_config()
 
 
 # ============================ 字体 ============================
@@ -352,7 +399,7 @@ func _spawn_danmaku(pname: String, msg: String, color: Color) -> void:
 	var travel: float = maxf(2.4, (start_x - end_x) / DANMAKU_SPEED)
 	var tw := row.create_tween()
 	tw.set_ignore_time_scale()
-	tw.tween_property(row, "modulate:a", DANMAKU_ALPHA, 0.22)
+	tw.tween_property(row, "modulate:a", _danmaku_alpha, 0.22)
 	tw.tween_property(row, "position:x", end_x, travel)
 	tw.tween_property(row, "modulate:a", 0.0, 0.45)
 	var entry: Dictionary = {"node": row, "key": key, "tween": tw}
