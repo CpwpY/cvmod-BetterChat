@@ -22,6 +22,26 @@ const DANMAKU_SPEED := 260.0
 const DANMAKU_ALPHA := 0.10
 const DANMAKU_MAX_ACTIVE := 24
 
+# ---- 语音聊天（1.2.0） ----
+const VOICE_TYPE := "BetterChatVoice"
+const VOICE_PROTO := 1
+const VOICE_STATE_ALL := 0      # 房间全员
+const VOICE_STATE_TEAM := 1     # 仅队友
+const VOICE_STATE_OFF := 2      # 关
+const VOICE_STATE_COUNT := 3
+const VOICE_SCOPE_ALL := 0
+const VOICE_SCOPE_TEAM := 1
+const VOICE_SAMPLE_RATE := 8000
+const VOICE_FRAMES_PER_PACKET := 2
+const VOICE_SAMPLES_PER_PACKET := 320   # 8000 * 20ms * 2
+const VOICE_MAX_FIFO_SAMPLES := 4800    # 0.6s @ 8k，防延迟堆积
+const VOICE_SPEAKER_TIMEOUT_US := 3000000
+const VOICE_VAD_MIN_THRESHOLD := 0.0035
+const VOICE_VAD_NOISE_FLOOR_INIT := 0.0015
+const VOICE_VAD_HANGOVER_PACKETS := 5
+const VOICE_BTN_WIDTH := 128.0
+const VOICE_BTN_HEIGHT := 38.0
+
 var _booted := false
 var _twemoji: FontFile
 var _noto: FontFile
@@ -43,19 +63,54 @@ var _danmaku_active: Array = []
 var _danmaku_by_key: Dictionary = {}
 var _danmaku_lane_until: Array = []
 
+# ---- 语音聊天状态 ----
+var _voice_codec = null
+var _voice_default_channel: int = VOICE_STATE_ALL
+var _voice_mic_default_on: bool = false
+var _voice_listen_default_on: bool = true
+var _mic_state: int = VOICE_STATE_OFF
+var _listen_state: int = VOICE_STATE_OFF
+var _room_sig := ""
+var _mic_pending := false
+var _mic_request_token := 0
+var _voice_capture_bus := -1
+var _voice_playback_bus := -1
+var _voice_input_enabled := false
+var _voice_prev_enable_input := false
+var _mic_player: AudioStreamPlayer
+var _capture_effect: AudioEffectCapture
+var _voice_seq := 0
+var _pcm_accum := PackedFloat32Array()
+var _vad_active := false
+var _vad_hangover := 0
+var _vad_noise_floor: float = VOICE_VAD_NOISE_FLOOR_INIT
+var _speakers: Dictionary = {}
+var _voice_btn_box: VBoxContainer
+var _voice_mic_btn: Button
+var _voice_listen_btn: Button
+var _voice_btn_parent_id := 0
+var _voice_settings_nodes: Array = []
+var _voice_default_channel_opt: OptionButton
+var _voice_mic_default_cb: CheckBox
+var _voice_listen_default_cb: CheckBox
+
 
 func apply(_mod_root: String) -> void:
 	_booted = true
 	process_priority = 1000
+	process_mode = Node.PROCESS_MODE_ALWAYS
 	set_process(true)
 	_load_config()
 	_load_fonts()
+	_load_voice_codec()
+	_voice_connect_transport()
 	_ensure_hooked()
 	_ensure_settings_control()
 
 
 func reset() -> void:
 	_booted = false
+	_voice_shutdown()
 	set_process(false)
 	_clear_danmaku()
 	_restore_fonts()
@@ -81,8 +136,21 @@ func reset() -> void:
 	_settings_alpha_row = null
 	_alpha_slider = null
 	_alpha_label = null
+	for node in _voice_settings_nodes:
+		if node != null and is_instance_valid(node):
+			var vp = node.get_parent()
+			if vp != null:
+				vp.remove_child(node)
+			node.queue_free()
+	_voice_settings_nodes.clear()
+	_voice_default_channel_opt = null
+	_voice_mic_default_cb = null
+	_voice_listen_default_cb = null
 	_danmaku_mode = false
 	_danmaku_alpha = 0.10
+	_voice_default_channel = VOICE_STATE_ALL
+	_voice_mic_default_on = false
+	_voice_listen_default_on = true
 	_twemoji = null
 	_noto = null
 
@@ -90,12 +158,14 @@ func reset() -> void:
 func _process(delta: float) -> void:
 	if not _booted:
 		return
+	_voice_process(delta)
 	_poll_t += delta
 	if _poll_t < POLL_INTERVAL:
 		return
 	_poll_t = 0.0
 	_ensure_hooked()
 	_ensure_settings_control()
+	_voice_ensure_buttons()
 	if _danmaku_mode:
 		_ensure_danmaku_layer()
 
@@ -105,6 +175,9 @@ func _process(delta: float) -> void:
 func _load_config() -> void:
 	_danmaku_mode = false
 	_danmaku_alpha = 0.10
+	_voice_default_channel = VOICE_STATE_ALL
+	_voice_mic_default_on = false
+	_voice_listen_default_on = true
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -116,13 +189,23 @@ func _load_config() -> void:
 	if data is Dictionary:
 		_danmaku_mode = bool(data.get("danmaku_mode", false))
 		_danmaku_alpha = clampf(float(data.get("danmaku_alpha", 0.10)), 0.05, 1.0)
+		var vc := str(data.get("voice_default_channel", "all"))
+		_voice_default_channel = VOICE_STATE_TEAM if vc == "team" else VOICE_STATE_ALL
+		_voice_mic_default_on = bool(data.get("voice_mic_default_on", false))
+		_voice_listen_default_on = bool(data.get("voice_listen_default_on", true))
 
 
 func _save_config() -> void:
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.WRITE)
 	if f == null:
 		return
-	f.store_string(JSON.stringify({"danmaku_mode": _danmaku_mode, "danmaku_alpha": _danmaku_alpha}, "\t"))
+	f.store_string(JSON.stringify({
+		"danmaku_mode": _danmaku_mode,
+		"danmaku_alpha": _danmaku_alpha,
+		"voice_default_channel": "team" if _voice_default_channel == VOICE_STATE_TEAM else "all",
+		"voice_mic_default_on": _voice_mic_default_on,
+		"voice_listen_default_on": _voice_listen_default_on,
+	}, "\t"))
 	f.close()
 
 
@@ -175,6 +258,93 @@ func _ensure_settings_control() -> void:
 	ahint.modulate = Color(1, 1, 1, 0.6)
 	arow.add_child(ahint)
 	_on_alpha_slider_changed(_danmaku_alpha)
+	_build_voice_settings(page)
+
+
+func _build_voice_settings(page: Node) -> void:
+	var title := Label.new()
+	title.name = "BetterChat_VoiceTitle"
+	title.text = "— 语音聊天 —"
+	title.add_theme_font_size_override("font_size", 18)
+	title.add_theme_color_override("font_color", Color(0.62, 0.86, 1.0, 1.0))
+	page.add_child(title)
+	_voice_settings_nodes.append(title)
+
+	var chrow := HBoxContainer.new()
+	chrow.name = "BetterChat_VoiceDefaultChannelRow"
+	chrow.add_theme_constant_override("separation", 10)
+	page.add_child(chrow)
+	_voice_settings_nodes.append(chrow)
+	var chlabel := Label.new()
+	chlabel.text = "语音默认频道："
+	chlabel.add_theme_font_size_override("font_size", 17)
+	chrow.add_child(chlabel)
+	var opt := OptionButton.new()
+	opt.name = "BetterChat_VoiceDefaultChannel"
+	opt.add_item("房间全员", VOICE_STATE_ALL)
+	opt.add_item("仅队友", VOICE_STATE_TEAM)
+	opt.selected = _voice_default_channel
+	opt.focus_mode = Control.FOCUS_NONE
+	opt.custom_minimum_size = Vector2(150, 32)
+	opt.add_theme_font_size_override("font_size", 17)
+	opt.tooltip_text = "进入新房间时，开启着的麦克风/收音器使用的频道；默认是「房间全员」。"
+	opt.item_selected.connect(_on_voice_default_channel_selected)
+	chrow.add_child(opt)
+	_voice_default_channel_opt = opt
+	var chint := Label.new()
+	chint.text = "（默认 房间全员；收音器为房间全员时也能听到队内频道的发言）"
+	chint.add_theme_font_size_override("font_size", 14)
+	chint.modulate = Color(1, 1, 1, 0.6)
+	chrow.add_child(chint)
+
+	var mic_cb := CheckBox.new()
+	mic_cb.name = "BetterChat_VoiceMicDefaultOn"
+	mic_cb.text = "麦克风默认为开启（进入新房间时；默认关闭）"
+	mic_cb.focus_mode = Control.FOCUS_NONE
+	mic_cb.add_theme_font_size_override("font_size", 17)
+	mic_cb.tooltip_text = "勾选后，每次进入新房间麦克风会自动开启到「语音默认频道」；取消则默认关闭。"
+	mic_cb.button_pressed = _voice_mic_default_on
+	mic_cb.toggled.connect(_on_voice_mic_default_toggled)
+	page.add_child(mic_cb)
+	_voice_settings_nodes.append(mic_cb)
+	_voice_mic_default_cb = mic_cb
+
+	var listen_cb := CheckBox.new()
+	listen_cb.name = "BetterChat_VoiceListenDefaultOn"
+	listen_cb.text = "收音器默认为开启（进入新房间时；默认开启 = 房间全员）"
+	listen_cb.focus_mode = Control.FOCUS_NONE
+	listen_cb.add_theme_font_size_override("font_size", 17)
+	listen_cb.tooltip_text = "勾选后，每次进入新房间收音器会自动开启到「语音默认频道」（默认房间全员）；取消则默认关闭。"
+	listen_cb.button_pressed = _voice_listen_default_on
+	listen_cb.toggled.connect(_on_voice_listen_default_toggled)
+	page.add_child(listen_cb)
+	_voice_settings_nodes.append(listen_cb)
+	_voice_listen_default_cb = listen_cb
+
+	var hint := Label.new()
+	hint.name = "BetterChat_VoiceHint"
+	hint.text = "每次进入新房间，麦克风和收音器都会恢复为：默认频道 + 上面的默认开/关。\n房间内点击快捷发言旁的两个按钮可临时切换：房间全员 → 仅队友 → 关。\n麦克风默认关；收音器默认开（房间全员）。这里的默认值改动对下一个进入的房间生效。"
+	hint.add_theme_font_size_override("font_size", 14)
+	hint.modulate = Color(1, 1, 1, 0.62)
+	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	hint.custom_minimum_size = Vector2(520, 0)
+	page.add_child(hint)
+	_voice_settings_nodes.append(hint)
+
+
+func _on_voice_default_channel_selected(index: int) -> void:
+	_voice_default_channel = VOICE_STATE_TEAM if index == 1 else VOICE_STATE_ALL
+	_save_config()
+
+
+func _on_voice_mic_default_toggled(on: bool) -> void:
+	_voice_mic_default_on = on
+	_save_config()
+
+
+func _on_voice_listen_default_toggled(on: bool) -> void:
+	_voice_listen_default_on = on
+	_save_config()
 
 
 func _set_danmaku_mode(on: bool) -> void:
@@ -477,4 +647,841 @@ func _clear_danmaku() -> void:
 	if is_instance_valid(_danmaku_layer):
 		_danmaku_layer.queue_free()
 	_danmaku_layer = null
+
+
+# ============================ 语音聊天（1.2.0） ============================
+# 开/关麦模式（不是按住说话）；每个房间成员独立选择：
+#   麦克风：房间全员 / 仅队友 / 关    收音器：房间全员 / 仅队友 / 关
+# 语音包走游戏现有网络：
+#   官方服务器：Net.send(Broadcast) → 房间服中继 → Client.sync_data_received
+#   局域网：客机 → 房主（ServerProcessor.message_receive）→ 房主中继广播 → 各客机
+#   Steam：0.72.5 的 SteamClient 没有对 Mod 暴露自定义包接收信号，暂不支持。
+
+func _load_voice_codec() -> void:
+	if _voice_codec != null:
+		return
+	var base_dir := ""
+	if get_script() != null:
+		base_dir = get_script().resource_path.get_base_dir()
+	if base_dir.is_empty():
+		push_warning(MOD_TAG + " 无法定位 Mod 目录，语音不可用")
+		return
+	var path := base_dir.path_join("voice_codec.gd")
+	var scr = load(path)
+	if scr == null:
+		push_warning(MOD_TAG + " 语音编解码脚本加载失败: " + path)
+		return
+	_voice_codec = scr.new()
+
+
+func _voice_connect_transport() -> void:
+	if is_instance_valid(Client) and Client.has_signal("sync_data_received"):
+		if not Client.sync_data_received.is_connected(_on_voice_server_sync_data):
+			Client.sync_data_received.connect(_on_voice_server_sync_data)
+	if is_instance_valid(ServerProcessor) and ServerProcessor.has_signal("message_receive"):
+		if not ServerProcessor.message_receive.is_connected(_on_voice_lan_message):
+			ServerProcessor.message_receive.connect(_on_voice_lan_message)
+
+
+func _voice_disconnect_transport() -> void:
+	if is_instance_valid(Client) and Client.has_signal("sync_data_received"):
+		if Client.sync_data_received.is_connected(_on_voice_server_sync_data):
+			Client.sync_data_received.disconnect(_on_voice_server_sync_data)
+	if is_instance_valid(ServerProcessor) and ServerProcessor.has_signal("message_receive"):
+		if ServerProcessor.message_receive.is_connected(_on_voice_lan_message):
+			ServerProcessor.message_receive.disconnect(_on_voice_lan_message)
+
+
+func _on_voice_server_sync_data(data: Dictionary) -> void:
+	if not _booted or not (data is Dictionary):
+		return
+	if str(data.get("type", "")) != VOICE_TYPE:
+		return
+	if _voice_backend() != 1:
+		return
+	_voice_handle_packet(data)
+
+
+func _on_voice_lan_message(data: Variant) -> void:
+	if not _booted or not (data is Dictionary):
+		return
+	var packet: Dictionary = data
+	if str(packet.get("type", "")) != VOICE_TYPE:
+		return
+	if _voice_backend() != 2:
+		return
+	if Local.is_hosting:
+		# 房主：收到的只可能是某个客机发来的原始包。用真实发送者校正 speaker，再中继给其他人。
+		var real := 0
+		real = int(multiplayer.get_remote_sender_id())
+		if real <= 0:
+			real = int(packet.get("id", -1))
+		if real <= 0 or real == int(Game.peer_id):
+			return
+		var forwarded: Dictionary = packet.duplicate()
+		forwarded["s"] = real
+		if not _voice_room_member(real):
+			return
+		_voice_handle_packet(forwarded)
+		_voice_relay_packet(forwarded)
+	else:
+		_voice_handle_packet(packet)
+
+
+func _voice_relay_packet(packet: Dictionary) -> void:
+	if _voice_backend() != 2 or not Local.is_hosting:
+		return
+	if _room_sig.is_empty():
+		return
+	Net.send(packet.duplicate(), Net.SendMode.Broadcast, false, false)
+
+
+## 0=None/离线 1=官方服务器(Client) 2=局域网(Local) 3=Steam
+func _voice_backend() -> int:
+	if not is_instance_valid(Net):
+		return 0
+	return int(Net.backend())
+
+
+func _voice_backend_supported() -> bool:
+	var b := _voice_backend()
+	return b == 1 or b == 2
+
+
+func _voice_room_signature() -> String:
+	if not is_instance_valid(Game):
+		return ""
+	if not bool(Game.get("is_in_room")):
+		return ""
+	if not is_instance_valid(Net) or not Net.is_online():
+		return ""
+	var b := _voice_backend()
+	if b == 0:
+		return ""
+	var rid := ""
+	if b == 1:
+		if is_instance_valid(Client):
+			rid = str(Client.current_room_id)
+	elif b == 2:
+		if is_instance_valid(Local):
+			rid = ""
+	elif b == 3:
+		if is_instance_valid(SteamClient):
+			rid = str(SteamClient.current_lobby_id)
+	var rname := ""
+	var info = Game.get("current_room_info")
+	if info is Dictionary:
+		rname = str(info.get("id", info.get("room_id", ""))) + "|" + str(info.get("name", ""))
+	return "%d|%s|%s" % [b, rid, rname]
+
+
+func _voice_room_member(pid: int) -> bool:
+	if pid == int(Game.peer_id):
+		return true
+	var names = Game.get("room_player_names")
+	if names is Dictionary and names.has(pid):
+		return true
+	return false
+
+
+func _voice_team_of(pid: int) -> int:
+	var heroes = Game.get("room_heroes")
+	if heroes is Dictionary:
+		for gi in heroes:
+			var slot = heroes[gi]
+			if slot is Dictionary and int(slot.get("player_id", -1)) == pid:
+				return int(slot.get("team", 0))
+	return 0
+
+
+func _voice_same_team(a: int, b: int) -> bool:
+	if a == 0 or b == 0 or a == -1 or b == -1:
+		return false
+	var ta := _voice_team_of(a)
+	var tb := _voice_team_of(b)
+	return ta != 0 and ta == tb
+
+
+func _voice_can_use() -> bool:
+	return _booted and not _room_sig.is_empty() and _voice_backend_supported()
+
+
+func _voice_process(_delta: float) -> void:
+	_voice_update_room_state()
+	_voice_update_buttons_layout()
+	_voice_process_capture()
+	_voice_process_speakers()
+
+
+func _voice_update_room_state() -> void:
+	var sig := _voice_room_signature()
+	if sig == _room_sig:
+		return
+	var old_sig := _room_sig
+	_room_sig = sig
+	if sig.is_empty():
+		if not old_sig.is_empty():
+			_voice_on_leave_room()
+		else:
+			_mic_state = VOICE_STATE_OFF
+			_listen_state = VOICE_STATE_OFF
+	else:
+		_voice_on_enter_room()
+
+
+func _voice_on_enter_room() -> void:
+	_mic_request_token += 1
+	_mic_pending = false
+	_voice_stop_capture()
+	_voice_stop_all_speakers()
+	_pcm_accum = PackedFloat32Array()
+	_vad_active = false
+	_vad_hangover = 0
+	_vad_noise_floor = VOICE_VAD_NOISE_FLOOR_INIT
+	if not _voice_backend_supported():
+		# Steam 房间：保留按钮可见但标不支持；状态保持关，避免误采集
+		_mic_state = VOICE_STATE_OFF
+		_listen_state = VOICE_STATE_OFF
+		_voice_refresh_buttons()
+		return
+	# 每次进入新房间：麦克风/收音器恢复成设置里的默认状态
+	_mic_state = _voice_default_channel if _voice_mic_default_on else VOICE_STATE_OFF
+	_listen_state = _voice_default_channel if _voice_listen_default_on else VOICE_STATE_OFF
+	_voice_refresh_buttons()
+	if _mic_state != VOICE_STATE_OFF:
+		_voice_request_mic_on()
+
+
+func _voice_on_leave_room() -> void:
+	_mic_request_token += 1
+	_mic_pending = false
+	_mic_state = VOICE_STATE_OFF
+	_listen_state = VOICE_STATE_OFF
+	_voice_stop_capture()
+	_voice_stop_all_speakers()
+	_pcm_accum = PackedFloat32Array()
+	_vad_active = false
+	_vad_hangover = 0
+	_voice_refresh_buttons()
+
+
+func _voice_ensure_permission() -> bool:
+	var mic = get_node_or_null("/root/Microphone")
+	if mic != null and mic.has_method("ensure_permission"):
+		var r = await mic.ensure_permission()
+		return bool(r)
+	# 旧版（无 Microphone helper）：桌面端本来不需要运行时权限；Android 旧版清单没声明权限，拿不到麦
+	if OS.get_name() != "Android":
+		return true
+	return false
+
+
+func _voice_request_mic_on() -> void:
+	if _mic_state == VOICE_STATE_OFF or not _voice_backend_supported():
+		return
+	_mic_request_token += 1
+	var token := _mic_request_token
+	_mic_pending = true
+	_voice_refresh_buttons()
+	var ok: bool = await _voice_ensure_permission()
+	if not _booted or token != _mic_request_token or _room_sig.is_empty() or _mic_state == VOICE_STATE_OFF:
+		return
+	_mic_pending = false
+	if ok:
+		_voice_start_capture()
+	else:
+		_mic_state = VOICE_STATE_OFF
+		_voice_toast("未获得麦克风权限：可在 系统设置 → 应用 → 赛博排球 → 权限 中开启麦克风。需要赛博排球 v0.72.5 或更新版本。")
+	_voice_refresh_buttons()
+
+
+func _voice_on_mic_pressed() -> void:
+	if not _voice_can_use():
+		return
+	var prev := _mic_state
+	var next_state := (prev + 1) % VOICE_STATE_COUNT
+	if prev != VOICE_STATE_OFF and next_state != VOICE_STATE_OFF:
+		# 开→换频道：不重启采集，下一包按新频道发送
+		_mic_state = next_state
+		_voice_refresh_buttons()
+		return
+	_mic_state = next_state
+	if _mic_state == VOICE_STATE_OFF:
+		_mic_request_token += 1
+		_mic_pending = false
+		_voice_stop_capture()
+		_voice_refresh_buttons()
+	else:
+		_voice_request_mic_on()
+
+
+func _voice_on_listen_pressed() -> void:
+	if not _voice_can_use():
+		return
+	_listen_state = (_listen_state + 1) % VOICE_STATE_COUNT
+	_voice_stop_all_speakers()
+	_voice_refresh_buttons()
+
+
+func _voice_state_short(state: int) -> String:
+	match state:
+		VOICE_STATE_ALL:
+			return "房间全员"
+		VOICE_STATE_TEAM:
+			return "仅队友"
+		_:
+			return "关"
+
+
+func _voice_state_color(state: int) -> Color:
+	match state:
+		VOICE_STATE_ALL:
+			return Color(0.55, 0.95, 0.66, 1.0)
+		VOICE_STATE_TEAM:
+			return Color(0.56, 0.82, 1.0, 1.0)
+		_:
+			return Color(0.86, 0.70, 0.70, 1.0)
+
+
+func _voice_mic_tooltip() -> String:
+	var s: String = "麦克风：%s。点击切换：房间全员 → 仅队友 → 关。\n开着时自动发送你的语音（不是按住说话）。" % _voice_state_short(_mic_state)
+	if _mic_state == VOICE_STATE_ALL:
+		s += "\n房间全员：同房间的人都能听到你（他们需开着收音器）。"
+	elif _mic_state == VOICE_STATE_TEAM:
+		s += "\n仅队友：队友能听到你；收音器设为房间全员的人也能听到队内频道。"
+	return s
+
+
+func _voice_listen_tooltip() -> String:
+	var s: String = "收音器：%s。点击切换：房间全员 → 仅队友 → 关。\n" % _voice_state_short(_listen_state)
+	if _listen_state == VOICE_STATE_ALL:
+		s += "房间全员：能听到房间内所有人的发言，包括队内频道的发言。"
+	elif _listen_state == VOICE_STATE_TEAM:
+		s += "仅队友：只听到同队队友的发言。"
+	else:
+		s += "关：不接收任何人的语音。"
+	return s
+
+
+func _voice_refresh_buttons() -> void:
+	if not is_instance_valid(_voice_btn_box):
+		return
+	var supported := _voice_backend_supported()
+	if is_instance_valid(_voice_mic_btn):
+		if not supported:
+			_voice_mic_btn.text = "麦克风：不支持"
+			_voice_mic_btn.disabled = true
+			_voice_mic_btn.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7, 1.0))
+			_voice_mic_btn.tooltip_text = "当前联机方式暂不支持语音（Steam 大厅 v1 不支持）；官方服务器/局域网房间可用。"
+		else:
+			_voice_mic_btn.disabled = false
+			_voice_mic_btn.text = "麦克风：请求中…" if _mic_pending else ("麦克风：" + _voice_state_short(_mic_state))
+			_voice_mic_btn.add_theme_color_override("font_color", _voice_state_color(_mic_state))
+			_voice_mic_btn.tooltip_text = _voice_mic_tooltip()
+	if is_instance_valid(_voice_listen_btn):
+		if not supported:
+			_voice_listen_btn.text = "收音器：不支持"
+			_voice_listen_btn.disabled = true
+			_voice_listen_btn.add_theme_color_override("font_color", Color(0.7, 0.7, 0.7, 1.0))
+			_voice_listen_btn.tooltip_text = "当前联机方式暂不支持语音（Steam 大厅 v1 不支持）；官方服务器/局域网房间可用。"
+		else:
+			_voice_listen_btn.disabled = false
+			_voice_listen_btn.text = "收音器：" + _voice_state_short(_listen_state)
+			_voice_listen_btn.add_theme_color_override("font_color", _voice_state_color(_listen_state))
+			_voice_listen_btn.tooltip_text = _voice_listen_tooltip()
+
+
+func _voice_get_fast_box() -> VBoxContainer:
+	if not is_instance_valid(GameCanvs):
+		return null
+	var pm = GameCanvs.get("player_message")
+	if pm == null or not is_instance_valid(pm):
+		return null
+	var fb = pm.get("fast_message_box")
+	if fb is VBoxContainer:
+		return fb
+	var fallback = pm.get_node_or_null("%FastMessageBox")
+	if fallback is VBoxContainer:
+		return fallback
+	return null
+
+
+func _voice_ensure_buttons() -> void:
+	var fb := _voice_get_fast_box()
+	if fb == null or not is_instance_valid(fb):
+		return
+	var parent := fb.get_parent()
+	if parent == null or not is_instance_valid(parent):
+		return
+	if is_instance_valid(_voice_btn_box) and _voice_btn_parent_id == parent.get_instance_id():
+		return
+	if is_instance_valid(_voice_btn_box):
+		_voice_btn_box.queue_free()
+	_voice_btn_box = VBoxContainer.new()
+	_voice_btn_box.name = "BetterChat_VoiceButtons"
+	_voice_btn_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_voice_btn_box.add_theme_constant_override("separation", 6)
+	parent.add_child(_voice_btn_box)
+	_voice_btn_parent_id = parent.get_instance_id()
+	_voice_mic_btn = Button.new()
+	_voice_mic_btn.name = "BetterChatVoiceMicButton"
+	_voice_mic_btn.focus_mode = Control.FOCUS_NONE
+	_voice_mic_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	_voice_mic_btn.custom_minimum_size = Vector2(VOICE_BTN_WIDTH, VOICE_BTN_HEIGHT)
+	_voice_mic_btn.add_theme_font_size_override("font_size", 14)
+	_voice_mic_btn.pressed.connect(_voice_on_mic_pressed)
+	_voice_btn_box.add_child(_voice_mic_btn)
+	_voice_listen_btn = Button.new()
+	_voice_listen_btn.name = "BetterChatVoiceListenButton"
+	_voice_listen_btn.focus_mode = Control.FOCUS_NONE
+	_voice_listen_btn.mouse_filter = Control.MOUSE_FILTER_STOP
+	_voice_listen_btn.custom_minimum_size = Vector2(VOICE_BTN_WIDTH, VOICE_BTN_HEIGHT)
+	_voice_listen_btn.add_theme_font_size_override("font_size", 14)
+	_voice_listen_btn.pressed.connect(_voice_on_listen_pressed)
+	_voice_btn_box.add_child(_voice_listen_btn)
+	_voice_refresh_buttons()
+
+
+func _voice_update_buttons_layout() -> void:
+	if not is_instance_valid(_voice_btn_box):
+		_voice_ensure_buttons()
+	if _room_sig.is_empty():
+		if is_instance_valid(_voice_btn_box):
+			_voice_btn_box.visible = false
+		return
+	if not is_instance_valid(_voice_btn_box):
+		return
+	var fb := _voice_get_fast_box()
+	if fb == null or not is_instance_valid(fb) or not fb.is_visible_in_tree():
+		_voice_btn_box.visible = false
+		return
+	_voice_btn_box.visible = true
+	# 紧贴快捷发言栏右侧，和它顶部对齐；若超出屏幕则夹回可见范围
+	var fb_pos := fb.position
+	var fb_size := fb.get_combined_minimum_size()
+	# BetterQuickChat 可能把快捷发言排成多列/横排，以它的实际矩形为准
+	if fb.size.x > 1.0:
+		fb_size.x = maxf(fb_size.x, fb.size.x)
+	if fb.size.y > 1.0:
+		fb_size.y = maxf(fb_size.y, fb.size.y)
+	var vb_min := _voice_btn_box.get_combined_minimum_size()
+	var px := fb_pos.x + fb_size.x + 8.0
+	var py := fb_pos.y
+	var parent_ctl := fb.get_parent() as Control
+	if parent_ctl != null and parent_ctl.size.x > 1.0:
+		px = clampf(px, 0.0, maxf(0.0, parent_ctl.size.x - vb_min.x - 4.0))
+	_voice_btn_box.position = Vector2(px, py)
+
+
+# ---------------------------- 采集与发送 ----------------------------
+
+func _voice_ensure_audio_buses() -> bool:
+	if _voice_backend() == 3:
+		return false
+	# 游戏工程没有开启 audio/driver/enable_input；运行时打开引擎输入，否则 AudioStreamMicrophone 采不到数据
+	if not _voice_input_enabled:
+		_voice_prev_enable_input = bool(ProjectSettings.get_setting("audio/driver/enable_input"))
+		if not _voice_prev_enable_input:
+			ProjectSettings.set_setting("audio/driver/enable_input", true)
+		if AudioServer.has_method("set_input_device_active"):
+			AudioServer.set_input_device_active(true)
+		_voice_input_enabled = true
+	var ci := _voice_capture_bus
+	if ci < 0 or AudioServer.get_bus_index("BetterChatCapture") != ci:
+		ci = AudioServer.get_bus_index("BetterChatCapture")
+		if ci == -1:
+			AudioServer.add_bus()
+			ci = AudioServer.get_bus_count() - 1
+			AudioServer.set_bus_name(ci, "BetterChatCapture")
+		AudioServer.set_bus_send(ci, "")
+		AudioServer.set_bus_mute(ci, false)
+		AudioServer.set_bus_volume_db(ci, 0.0)
+		var cap: AudioEffectCapture = null
+		for i in AudioServer.get_bus_effect_count(ci):
+			var eff = AudioServer.get_bus_effect(ci, i)
+			if eff is AudioEffectCapture:
+				cap = eff
+				break
+		if cap == null:
+			cap = AudioEffectCapture.new()
+			cap.buffer_length = 0.25
+			AudioServer.add_bus_effect(ci, cap)
+		_capture_effect = cap
+		_voice_capture_bus = ci
+	var pi := _voice_playback_bus
+	if pi < 0 or AudioServer.get_bus_index("BetterChatPlayback") != pi:
+		pi = AudioServer.get_bus_index("BetterChatPlayback")
+		if pi == -1:
+			AudioServer.add_bus()
+			pi = AudioServer.get_bus_count() - 1
+			AudioServer.set_bus_name(pi, "BetterChatPlayback")
+		AudioServer.set_bus_send(pi, "Master")
+		AudioServer.set_bus_mute(pi, false)
+		AudioServer.set_bus_volume_db(pi, 0.0)
+		_voice_playback_bus = pi
+	return _capture_effect != null and is_instance_valid(_capture_effect)
+
+
+func _voice_start_capture() -> void:
+	if _voice_codec == null or _mic_state == VOICE_STATE_OFF or not _voice_backend_supported():
+		return
+	if not _voice_ensure_audio_buses():
+		return
+	if not is_instance_valid(_mic_player):
+		_mic_player = AudioStreamPlayer.new()
+		_mic_player.name = "BetterChatVoiceMic"
+		_mic_player.stream = AudioStreamMicrophone.new()
+		_mic_player.bus = "BetterChatCapture"
+		_mic_player.process_mode = Node.PROCESS_MODE_ALWAYS
+		add_child(_mic_player)
+	_mic_player.bus = "BetterChatCapture"
+	if AudioServer.has_method("set_input_device_active"):
+		AudioServer.set_input_device_active(true)
+	_capture_effect.clear_buffer()
+	_voice_codec.reset_all()
+	_pcm_accum = PackedFloat32Array()
+	_vad_active = false
+	_vad_hangover = 0
+	_vad_noise_floor = VOICE_VAD_NOISE_FLOOR_INIT
+	_mic_player.play()
+
+
+func _voice_stop_capture() -> void:
+	if _mic_player != null and is_instance_valid(_mic_player):
+		_mic_player.stop()
+	if AudioServer.has_method("set_input_device_active"):
+		AudioServer.set_input_device_active(false)
+	if _capture_effect != null and is_instance_valid(_capture_effect):
+		_capture_effect.clear_buffer()
+	_pcm_accum = PackedFloat32Array()
+
+
+func _voice_process_capture() -> void:
+	if _mic_state == VOICE_STATE_OFF or _mic_pending or _room_sig.is_empty():
+		return
+	if not _voice_backend_supported() or _voice_codec == null:
+		return
+	if _capture_effect == null or not is_instance_valid(_capture_effect):
+		return
+	if not is_instance_valid(_mic_player) or not _mic_player.playing:
+		return
+	var avail: int = _capture_effect.get_frames_available()
+	if avail <= 0:
+		return
+	var frames: PackedVector2Array = _capture_effect.get_buffer(avail)
+	if frames.is_empty():
+		return
+	var rate: float = AudioServer.get_mix_rate()
+	var samples: PackedFloat32Array = _voice_codec.append_capture(frames, rate)
+	if samples.is_empty():
+		return
+	_pcm_accum.append_array(samples)
+	while _pcm_accum.size() >= VOICE_SAMPLES_PER_PACKET:
+		var chunk: PackedFloat32Array = _pcm_accum.slice(0, VOICE_SAMPLES_PER_PACKET)
+		_pcm_accum = _pcm_accum.slice(VOICE_SAMPLES_PER_PACKET)
+		_voice_send_chunk(chunk)
+
+
+func _voice_send_chunk(chunk: PackedFloat32Array) -> void:
+	if _mic_state == VOICE_STATE_OFF or _room_sig.is_empty() or not _voice_backend_supported():
+		return
+	if _voice_codec == null:
+		return
+	var packet := _voice_build_packet(chunk)
+	if packet.is_empty():
+		return
+	_voice_seq = (_voice_seq + 1) & 0xFFFF
+	Net.send(packet, Net.SendMode.Broadcast, false, false)
+
+
+## 根据当前麦克风状态构造一包；静音/门限未过返回 {}。
+func _voice_build_packet(chunk: PackedFloat32Array) -> Dictionary:
+	if _voice_codec == null or chunk.size() != VOICE_SAMPLES_PER_PACKET:
+		return {}
+	# 能量门限（自动开麦模式下的静音省流）：安静时不发包，不占网络/不占对端 CPU
+	var energy := 0.0
+	for i in chunk.size():
+		energy += chunk[i] * chunk[i]
+	energy = sqrt(energy / float(chunk.size()))
+	var threshold: float = maxf(VOICE_VAD_MIN_THRESHOLD, _vad_noise_floor * 2.8)
+	if energy >= threshold:
+		_vad_active = true
+		_vad_hangover = VOICE_VAD_HANGOVER_PACKETS
+	elif _vad_hangover > 0:
+		_vad_hangover -= 1
+	else:
+		_vad_active = false
+	if not _vad_active:
+		_vad_noise_floor = lerpf(_vad_noise_floor, clampf(energy, 0.0, 0.03), 0.05)
+		return {}
+	if energy < _vad_noise_floor * 1.5:
+		_vad_noise_floor = lerpf(_vad_noise_floor, energy, 0.01)
+	var pcm: PackedInt32Array = _voice_codec.floats_to_pcm16(chunk)
+	var payload: PackedByteArray = _voice_codec.encode_packet(pcm)
+	var scope := VOICE_SCOPE_ALL if _mic_state == VOICE_STATE_ALL else VOICE_SCOPE_TEAM
+	return {
+		"type": VOICE_TYPE,
+		"v": VOICE_PROTO,
+		"s": int(Game.peer_id),
+		"q": _voice_seq & 0xFFFF,
+		"c": scope,
+		"d": payload,
+	}
+
+
+# ---------------------------- 接收、抖动缓冲与播放 ----------------------------
+
+func _voice_handle_packet(packet: Dictionary) -> void:
+	if not _booted or _room_sig.is_empty():
+		return
+	if not _voice_backend_supported() or _listen_state == VOICE_STATE_OFF:
+		return
+	if _voice_codec == null:
+		return
+	if str(packet.get("type", "")) != VOICE_TYPE:
+		return
+	var ver = packet.get("v", 0)
+	if int(ver) != VOICE_PROTO:
+		return
+	var s_raw = packet.get("s", -1)
+	var speaker: int = int(s_raw)
+	if speaker <= 0 and speaker != int(Game.peer_id):
+		# Steam/部分平台 peer id 可能为负数/0？这里要求有效 id
+		if speaker == -1 or speaker == 0:
+			return
+	if speaker == int(Game.peer_id):
+		return
+	if not _voice_room_member(speaker):
+		return
+	var scope: int = int(packet.get("c", -1))
+	if scope != VOICE_SCOPE_ALL and scope != VOICE_SCOPE_TEAM:
+		return
+	# 收音器过滤：
+	#   房间全员 = 接收房间内所有人的发言（包括仅队友/队内频道的发言）
+	#   仅队友   = 只接收同队队友的发言（无论对方麦克风选的是全员还是仅队友）
+	if _listen_state == VOICE_STATE_TEAM:
+		if not _voice_same_team(speaker, int(Game.peer_id)):
+			return
+	var raw = packet.get("d")
+	if not (raw is PackedByteArray):
+		return
+	var samples: PackedFloat32Array = _voice_codec.decode_packet(raw)
+	if samples.is_empty():
+		return
+	_voice_push_speaker(speaker, samples, int(packet.get("q", 0)))
+
+
+func _voice_push_speaker(speaker: int, samples: PackedFloat32Array, seq: int) -> void:
+	var st = _speakers.get(speaker)
+	if st == null:
+		st = _voice_create_speaker(speaker)
+		if st == null:
+			return
+		_speakers[speaker] = st
+	var now_us: int = Time.get_ticks_usec()
+	st["last_rx_us"] = now_us
+	var next_seq: int = int(st["next_seq"])
+	if next_seq == -1:
+		next_seq = seq
+		st["next_seq"] = next_seq
+	var pending: Dictionary = st["pending"]
+	if seq == next_seq:
+		_voice_append_pcm(st, samples)
+		next_seq = (next_seq + 1) & 0xFFFF
+		while pending.has(next_seq):
+			var ps = pending[next_seq]
+			pending.erase(next_seq)
+			_voice_append_pcm(st, ps)
+			next_seq = (next_seq + 1) & 0xFFFF
+		st["next_seq"] = next_seq
+		st["gap_since_us"] = 0
+	elif pending.size() < 8:
+		pending[seq] = samples
+		if int(st["gap_since_us"]) == 0:
+			st["gap_since_us"] = now_us
+		# 丢包/乱序：等一小会儿（约 80ms）或积到 4 个未来包就跳过缺口
+		if now_us - int(st["gap_since_us"]) > 80000 or pending.size() >= 4:
+			_voice_skip_gap(st)
+	else:
+		_voice_skip_gap(st)
+	# 防止缓冲越积越多：超过 0.6s 丢弃最旧的，保持低延迟
+	var fifo: PackedFloat32Array = st["fifo"]
+	if fifo.size() > VOICE_MAX_FIFO_SAMPLES:
+		st["fifo"] = fifo.slice(fifo.size() - VOICE_MAX_FIFO_SAMPLES)
+
+
+func _voice_skip_gap(st: Dictionary) -> void:
+	var pending: Dictionary = st["pending"]
+	if pending.is_empty():
+		st["gap_since_us"] = 0
+		return
+	# 找序号最接近当前 next_seq 的待播包（模 65536 环绕）
+	var next_seq: int = int(st["next_seq"])
+	var best_key: int = -1
+	var best_dist: int = 1 << 30
+	for k in pending.keys():
+		var dist: int = (int(k) - next_seq) & 0xFFFF
+		if dist < best_dist:
+			best_dist = dist
+			best_key = int(k)
+	if best_key == -1:
+		return
+	st["next_seq"] = best_key
+	while pending.has(int(st["next_seq"])):
+		var ps = pending[int(st["next_seq"])]
+		pending.erase(int(st["next_seq"]))
+		_voice_append_pcm(st, ps)
+		st["next_seq"] = (int(st["next_seq"]) + 1) & 0xFFFF
+	st["gap_since_us"] = 0
+
+
+func _voice_append_pcm(st: Dictionary, samples: PackedFloat32Array) -> void:
+	var fifo: PackedFloat32Array = st["fifo"]
+	fifo.append_array(samples)
+	st["fifo"] = fifo
+
+
+func _voice_create_speaker(speaker: int) -> Variant:
+	if _voice_backend() == 3:
+		return null
+	if not _voice_ensure_audio_buses():
+		return null
+	var gen := AudioStreamGenerator.new()
+	gen.mix_rate = float(VOICE_SAMPLE_RATE)
+	gen.buffer_length = 0.2
+	var player := AudioStreamPlayer.new()
+	player.name = "BetterChatVoice_%s" % str(speaker)
+	player.stream = gen
+	player.bus = "BetterChatPlayback"
+	player.process_mode = Node.PROCESS_MODE_ALWAYS
+	player.volume_db = 0.0
+	add_child(player)
+	player.play()
+	var pb = player.get_stream_playback()
+	if pb == null or not (pb is AudioStreamGeneratorPlayback):
+		player.queue_free()
+		return null
+	var now_us: int = Time.get_ticks_usec()
+	return {
+		"speaker": speaker,
+		"player": player,
+		"playback": pb,
+		"fifo": PackedFloat32Array(),
+		"pending": {},
+		"next_seq": -1,
+		"last_rx_us": now_us,
+		"next_push_us": now_us,
+		"gap_since_us": 0,
+	}
+
+
+func _voice_process_speakers() -> void:
+	if _speakers.is_empty():
+		return
+	var now_us: int = Time.get_ticks_usec()
+	var chunk_frames: int = int(VOICE_SAMPLE_RATE * 0.02)   # 20ms = 160 frames
+	var chunk_step_us: int = int(float(chunk_frames) / float(VOICE_SAMPLE_RATE) * 1000000.0)
+	for speaker in _speakers.keys():
+		var st = _speakers[speaker]
+		var player = st.get("player")
+		if player == null or not is_instance_valid(player):
+			_speakers.erase(speaker)
+			continue
+		if now_us - int(st["last_rx_us"]) > VOICE_SPEAKER_TIMEOUT_US:
+			_voice_drop_speaker(speaker)
+			continue
+		var pb = st.get("playback")
+		if pb == null or not is_instance_valid(pb):
+			_voice_drop_speaker(speaker)
+			continue
+		var next_push: int = int(st["next_push_us"])
+		if now_us - next_push > 250000:
+			next_push = now_us
+		var guard := 0
+		while now_us >= next_push and guard < 10:
+			guard += 1
+			var avail: int = 0
+			if pb.has_method("get_frames_available"):
+				avail = int(pb.get_frames_available())
+			if avail > 0:
+				var n: int = mini(chunk_frames, avail)
+				var frames := PackedVector2Array()
+				frames.resize(n)
+				var fifo: PackedFloat32Array = st["fifo"]
+				var have: int = mini(n, fifo.size())
+				for i in have:
+					var v: float = clampf(fifo[i], -1.0, 1.0)
+					frames[i] = Vector2(v, v)
+				for i in range(have, n):
+					frames[i] = Vector2.ZERO
+				if have > 0:
+					st["fifo"] = fifo.slice(have)
+				if pb.has_method("push_buffer"):
+					pb.push_buffer(frames)
+			next_push += chunk_step_us
+		st["next_push_us"] = next_push
+
+
+func _voice_drop_speaker(speaker: int) -> void:
+	var st = _speakers.get(speaker)
+	if st == null:
+		return
+	var player = st.get("player")
+	if player != null and is_instance_valid(player):
+		player.stop()
+		player.queue_free()
+	_speakers.erase(speaker)
+
+
+func _voice_stop_all_speakers() -> void:
+	for speaker in _speakers.keys():
+		_voice_drop_speaker(speaker)
+	_speakers.clear()
+
+
+func _voice_cleanup_audio() -> void:
+	_voice_stop_all_speakers()
+	_voice_stop_capture()
+	if _mic_player != null and is_instance_valid(_mic_player):
+		_mic_player.queue_free()
+	_mic_player = null
+	_capture_effect = null
+	if _voice_input_enabled:
+		_voice_input_enabled = false
+		ProjectSettings.set_setting("audio/driver/enable_input", _voice_prev_enable_input)
+	for nm in ["BetterChatPlayback", "BetterChatCapture"]:
+		var idx: int = AudioServer.get_bus_index(nm)
+		if idx >= 0:
+			AudioServer.remove_bus(idx)
+	_voice_capture_bus = -1
+	_voice_playback_bus = -1
+
+
+func _voice_shutdown() -> void:
+	_mic_request_token += 1
+	_mic_pending = false
+	_voice_disconnect_transport()
+	_voice_cleanup_audio()
+	_mic_state = VOICE_STATE_OFF
+	_listen_state = VOICE_STATE_OFF
+	_room_sig = ""
+	_voice_seq = 0
+	_pcm_accum = PackedFloat32Array()
+	_vad_active = false
+	_vad_hangover = 0
+	_vad_noise_floor = VOICE_VAD_NOISE_FLOOR_INIT
+	if is_instance_valid(_voice_btn_box):
+		_voice_btn_box.queue_free()
+	_voice_btn_box = null
+	_voice_mic_btn = null
+	_voice_listen_btn = null
+	_voice_btn_parent_id = 0
+	_voice_codec = null
+
+
+func _voice_toast(text: String) -> void:
+	push_warning(MOD_TAG + " " + text)
+	# ShowMessage 是 class_name（非 autoload）：直接调静态方法
+	if is_inside_tree() and is_instance_valid(Game) and Game.get("message_control") != null:
+		ShowMessage.show_message(text, "Normal", Color(0.34, 0.22, 0.12))
 	_danmaku_root = null
