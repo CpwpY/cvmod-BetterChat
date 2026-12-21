@@ -39,6 +39,7 @@ const VOICE_SPEAKER_TIMEOUT_US := 3000000
 const VOICE_VAD_MIN_THRESHOLD := 0.0035
 const VOICE_VAD_NOISE_FLOOR_INIT := 0.0015
 const VOICE_VAD_HANGOVER_PACKETS := 5
+const VOICE_ECHO_GUARD_US := 400000   # 0.4s：远端语音播放期间/结束后 & 自己刚发过语音时，回声过滤暂停收发
 const VOICE_BTN_WIDTH := 128.0
 const VOICE_BTN_HEIGHT := 38.0
 
@@ -68,6 +69,7 @@ var _voice_codec = null
 var _voice_default_channel: int = VOICE_STATE_ALL
 var _voice_mic_default_on: bool = false
 var _voice_listen_default_on: bool = true
+var _voice_echo_filter: bool = true
 var _mic_state: int = VOICE_STATE_OFF
 var _listen_state: int = VOICE_STATE_OFF
 var _room_sig := ""
@@ -84,6 +86,8 @@ var _pcm_accum := PackedFloat32Array()
 var _vad_active := false
 var _vad_hangover := 0
 var _vad_noise_floor: float = VOICE_VAD_NOISE_FLOOR_INIT
+var _voice_echo_guard_until_us := 0
+var _voice_last_tx_us := 0
 var _speakers: Dictionary = {}
 var _voice_btn_box: VBoxContainer
 var _voice_mic_btn: Button
@@ -93,6 +97,7 @@ var _voice_settings_nodes: Array = []
 var _voice_default_channel_opt: OptionButton
 var _voice_mic_default_cb: CheckBox
 var _voice_listen_default_cb: CheckBox
+var _voice_echo_filter_cb: CheckBox
 
 
 func apply(_mod_root: String) -> void:
@@ -146,11 +151,15 @@ func reset() -> void:
 	_voice_default_channel_opt = null
 	_voice_mic_default_cb = null
 	_voice_listen_default_cb = null
+	_voice_echo_filter_cb = null
 	_danmaku_mode = false
 	_danmaku_alpha = 0.10
 	_voice_default_channel = VOICE_STATE_ALL
 	_voice_mic_default_on = false
 	_voice_listen_default_on = true
+	_voice_echo_filter = true
+	_voice_echo_guard_until_us = 0
+	_voice_last_tx_us = 0
 	_twemoji = null
 	_noto = null
 
@@ -178,6 +187,7 @@ func _load_config() -> void:
 	_voice_default_channel = VOICE_STATE_ALL
 	_voice_mic_default_on = false
 	_voice_listen_default_on = true
+	_voice_echo_filter = true
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -193,6 +203,7 @@ func _load_config() -> void:
 		_voice_default_channel = VOICE_STATE_TEAM if vc == "team" else VOICE_STATE_ALL
 		_voice_mic_default_on = bool(data.get("voice_mic_default_on", false))
 		_voice_listen_default_on = bool(data.get("voice_listen_default_on", true))
+		_voice_echo_filter = bool(data.get("voice_echo_filter", true))
 
 
 func _save_config() -> void:
@@ -205,6 +216,7 @@ func _save_config() -> void:
 		"voice_default_channel": "team" if _voice_default_channel == VOICE_STATE_TEAM else "all",
 		"voice_mic_default_on": _voice_mic_default_on,
 		"voice_listen_default_on": _voice_listen_default_on,
+		"voice_echo_filter": _voice_echo_filter,
 	}, "\t"))
 	f.close()
 
@@ -321,9 +333,21 @@ func _build_voice_settings(page: Node) -> void:
 	_voice_settings_nodes.append(listen_cb)
 	_voice_listen_default_cb = listen_cb
 
+	var echo_cb := CheckBox.new()
+	echo_cb.name = "BetterChat_VoiceEchoFilter"
+	echo_cb.text = "回声过滤（外放防回授，默认开启）"
+	echo_cb.focus_mode = Control.FOCUS_NONE
+	echo_cb.add_theme_font_size_override("font_size", 17)
+	echo_cb.tooltip_text = "默认开启：正在播放别人的语音期间及结束后约 0.4 秒内，暂停发送你的麦克风；你自己说话期间及结束后约 0.4 秒内，也不播放别人的语音——防止外放时把自己的声音回灌给对方/自己。代价：双方同时说话时像对讲机一样轮流；戴耳机想同时说话可关闭。"
+	echo_cb.button_pressed = _voice_echo_filter
+	echo_cb.toggled.connect(_on_voice_echo_filter_toggled)
+	page.add_child(echo_cb)
+	_voice_settings_nodes.append(echo_cb)
+	_voice_echo_filter_cb = echo_cb
+
 	var hint := Label.new()
 	hint.name = "BetterChat_VoiceHint"
-	hint.text = "每次进入新房间，麦克风和收音器都会恢复为：默认频道 + 上面的默认开/关。\n房间内点击快捷发言旁的两个按钮可临时切换：房间全员 → 仅队友 → 关。\n麦克风默认关；收音器默认开（房间全员）。这里的默认值改动对下一个进入的房间生效。"
+	hint.text = "每次进入新房间，麦克风和收音器都会恢复为：默认频道 + 上面的默认开/关。\n房间内点击快捷发言旁的两个按钮可临时切换：房间全员 → 仅队友 → 关。\n麦克风默认关；收音器默认开（房间全员）。这里的默认值改动对下一个进入的房间生效。\n回声过滤默认开启、实时生效：外放时听到别人说话会暂时停发你的麦克风，避免回声；戴耳机想同时说话可在上面关闭。"
 	hint.add_theme_font_size_override("font_size", 14)
 	hint.modulate = Color(1, 1, 1, 0.62)
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -344,6 +368,14 @@ func _on_voice_mic_default_toggled(on: bool) -> void:
 
 func _on_voice_listen_default_toggled(on: bool) -> void:
 	_voice_listen_default_on = on
+	_save_config()
+
+
+func _on_voice_echo_filter_toggled(on: bool) -> void:
+	_voice_echo_filter = on
+	if not on:
+		_voice_echo_guard_until_us = 0
+	_voice_refresh_buttons()
 	_save_config()
 
 
@@ -647,6 +679,7 @@ func _clear_danmaku() -> void:
 	if is_instance_valid(_danmaku_layer):
 		_danmaku_layer.queue_free()
 	_danmaku_layer = null
+	_danmaku_root = null
 
 
 # ============================ 语音聊天（1.2.0） ============================
@@ -809,8 +842,8 @@ func _voice_can_use() -> bool:
 func _voice_process(_delta: float) -> void:
 	_voice_update_room_state()
 	_voice_update_buttons_layout()
-	_voice_process_capture()
 	_voice_process_speakers()
+	_voice_process_capture()
 
 
 func _voice_update_room_state() -> void:
@@ -949,6 +982,8 @@ func _voice_mic_tooltip() -> String:
 		s += "\n房间全员：同房间的人都能听到你（他们需开着收音器）。"
 	elif _mic_state == VOICE_STATE_TEAM:
 		s += "\n仅队友：队友能听到你；收音器设为房间全员的人也能听到队内频道。"
+	if _voice_echo_filter:
+		s += "\n回声过滤已开：听到别人说话时（及结束后约0.4秒）会自动停发你的麦克风，防外放回声；戴耳机可在 设置→显示 关闭。"
 	return s
 
 
@@ -1149,6 +1184,7 @@ func _voice_start_capture() -> void:
 func _voice_stop_capture() -> void:
 	if _mic_player != null and is_instance_valid(_mic_player):
 		_mic_player.stop()
+	_voice_last_tx_us = 0
 	if AudioServer.has_method("set_input_device_active"):
 		AudioServer.set_input_device_active(false)
 	if _capture_effect != null and is_instance_valid(_capture_effect):
@@ -1190,6 +1226,7 @@ func _voice_send_chunk(chunk: PackedFloat32Array) -> void:
 	var packet := _voice_build_packet(chunk)
 	if packet.is_empty():
 		return
+	_voice_last_tx_us = Time.get_ticks_usec()
 	_voice_seq = (_voice_seq + 1) & 0xFFFF
 	Net.send(packet, Net.SendMode.Broadcast, false, false)
 
@@ -1197,6 +1234,12 @@ func _voice_send_chunk(chunk: PackedFloat32Array) -> void:
 ## 根据当前麦克风状态构造一包；静音/门限未过返回 {}。
 func _voice_build_packet(chunk: PackedFloat32Array) -> Dictionary:
 	if _voice_codec == null or chunk.size() != VOICE_SAMPLES_PER_PACKET:
+		return {}
+	# 回声过滤（外放防回授）：远端语音正在播放/刚播完 0.4s 内，不发送本机采集到的声音，
+	# 否则麦克风会把扬声器里的对方语音（以及回灌回来的自己声音）再发回去形成回声。
+	if _voice_echo_filter and Time.get_ticks_usec() < _voice_echo_guard_until_us:
+		_vad_active = false
+		_vad_hangover = 0
 		return {}
 	# 能量门限（自动开麦模式下的静音省流）：安静时不发包，不占网络/不占对端 CPU
 	var energy := 0.0
@@ -1237,6 +1280,10 @@ func _voice_handle_packet(packet: Dictionary) -> void:
 	if not _voice_backend_supported() or _listen_state == VOICE_STATE_OFF:
 		return
 	if _voice_codec == null:
+		return
+	# 回声过滤（接收侧）：自己正在说话/刚说完 0.4s 内不播放别人的语音，
+	# 避免外放时听到经由别人麦克风回灌的自己的声音（对旧版客户端也有效）。
+	if _voice_echo_filter and _mic_state != VOICE_STATE_OFF and _voice_last_tx_us > 0 and Time.get_ticks_usec() - _voice_last_tx_us < VOICE_ECHO_GUARD_US:
 		return
 	if str(packet.get("type", "")) != VOICE_TYPE:
 		return
@@ -1280,6 +1327,7 @@ func _voice_push_speaker(speaker: int, samples: PackedFloat32Array, seq: int) ->
 		_speakers[speaker] = st
 	var now_us: int = Time.get_ticks_usec()
 	st["last_rx_us"] = now_us
+	_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
 	var next_seq: int = int(st["next_seq"])
 	if next_seq == -1:
 		next_seq = seq
@@ -1416,6 +1464,7 @@ func _voice_process_speakers() -> void:
 					frames[i] = Vector2.ZERO
 				if have > 0:
 					st["fifo"] = fifo.slice(have)
+					_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
 				if pb.has_method("push_buffer"):
 					pb.push_buffer(frames)
 			next_push += chunk_step_us
@@ -1437,6 +1486,7 @@ func _voice_stop_all_speakers() -> void:
 	for speaker in _speakers.keys():
 		_voice_drop_speaker(speaker)
 	_speakers.clear()
+	_voice_echo_guard_until_us = 0
 
 
 func _voice_cleanup_audio() -> void:
@@ -1470,6 +1520,8 @@ func _voice_shutdown() -> void:
 	_vad_active = false
 	_vad_hangover = 0
 	_vad_noise_floor = VOICE_VAD_NOISE_FLOOR_INIT
+	_voice_echo_guard_until_us = 0
+	_voice_last_tx_us = 0
 	if is_instance_valid(_voice_btn_box):
 		_voice_btn_box.queue_free()
 	_voice_btn_box = null
@@ -1484,4 +1536,3 @@ func _voice_toast(text: String) -> void:
 	# ShowMessage 是 class_name（非 autoload）：直接调静态方法
 	if is_inside_tree() and is_instance_valid(Game) and Game.get("message_control") != null:
 		ShowMessage.show_message(text, "Normal", Color(0.34, 0.22, 0.12))
-	_danmaku_root = null
