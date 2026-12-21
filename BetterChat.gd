@@ -1121,39 +1121,42 @@ func _voice_ensure_audio_buses() -> bool:
 		if AudioServer.has_method("set_input_device_active"):
 			AudioServer.set_input_device_active(true)
 		_voice_input_enabled = true
-	var ci := _voice_capture_bus
-	if ci < 0 or AudioServer.get_bus_index("BetterChatCapture") != ci:
-		ci = AudioServer.get_bus_index("BetterChatCapture")
-		if ci == -1:
-			AudioServer.add_bus()
-			ci = AudioServer.get_bus_count() - 1
-			AudioServer.set_bus_name(ci, "BetterChatCapture")
-		AudioServer.set_bus_send(ci, "")
-		AudioServer.set_bus_mute(ci, false)
-		AudioServer.set_bus_volume_db(ci, 0.0)
-		var cap: AudioEffectCapture = null
-		for i in AudioServer.get_bus_effect_count(ci):
-			var eff = AudioServer.get_bus_effect(ci, i)
-			if eff is AudioEffectCapture:
-				cap = eff
-				break
-		if cap == null:
-			cap = AudioEffectCapture.new()
-			cap.buffer_length = 0.25
-			AudioServer.add_bus_effect(ci, cap)
-		_capture_effect = cap
-		_voice_capture_bus = ci
-	var pi := _voice_playback_bus
-	if pi < 0 or AudioServer.get_bus_index("BetterChatPlayback") != pi:
-		pi = AudioServer.get_bus_index("BetterChatPlayback")
-		if pi == -1:
-			AudioServer.add_bus()
-			pi = AudioServer.get_bus_count() - 1
-			AudioServer.set_bus_name(pi, "BetterChatPlayback")
-		AudioServer.set_bus_send(pi, "Master")
-		AudioServer.set_bus_mute(pi, false)
-		AudioServer.set_bus_volume_db(pi, 0.0)
-		_voice_playback_bus = pi
+	# 采集总线：必须「只听不出」（采集照常、绝不进耳机）。两条都设，而且**每次都重新断言**：
+	#   * AudioServer.set_bus_send(ci, "") 在 Godot 4.6 实测**并不能断开输出**：get_bus_send 读回空串，
+	#     但麦克风声音仍会进 Master → 耳机（戴耳机也会听到自己说话/回音，1.2.1 回声的根因）。
+	#   * AudioServer.set_bus_mute(ci, true) 才真正挡住输出；挂在这条总线上的 AudioEffectCapture
+	#     仍能拿到完整原始波形（真麦克风/真实音频驱动实测采集 RMS 0.3183 不变）。
+	# 断言放在 if 外面：每次进入房间/新建播放器/换音频设备都会重新纠正，其他 Mod 改过也能恢复。
+	var ci := AudioServer.get_bus_index("BetterChatCapture")
+	if ci == -1:
+		AudioServer.add_bus()
+		ci = AudioServer.get_bus_count() - 1
+		AudioServer.set_bus_name(ci, "BetterChatCapture")
+	AudioServer.set_bus_send(ci, "")
+	AudioServer.set_bus_mute(ci, true)
+	AudioServer.set_bus_volume_db(ci, 0.0)
+	_voice_capture_bus = ci
+	var cap: AudioEffectCapture = null
+	for i in AudioServer.get_bus_effect_count(ci):
+		var eff = AudioServer.get_bus_effect(ci, i)
+		if eff is AudioEffectCapture:
+			cap = eff
+			break
+	if cap == null:
+		cap = AudioEffectCapture.new()
+		cap.buffer_length = 0.25
+		AudioServer.add_bus_effect(ci, cap)
+	_capture_effect = cap
+	# 播放总线：反过来，必须送 Master 且不静音，否则听不到别人说话；每次也重新断言。
+	var pi := AudioServer.get_bus_index("BetterChatPlayback")
+	if pi == -1:
+		AudioServer.add_bus()
+		pi = AudioServer.get_bus_count() - 1
+		AudioServer.set_bus_name(pi, "BetterChatPlayback")
+	AudioServer.set_bus_send(pi, "Master")
+	AudioServer.set_bus_mute(pi, false)
+	AudioServer.set_bus_volume_db(pi, 0.0)
+	_voice_playback_bus = pi
 	return _capture_effect != null and is_instance_valid(_capture_effect)
 
 
