@@ -36,10 +36,19 @@ const VOICE_FRAMES_PER_PACKET := 2
 const VOICE_SAMPLES_PER_PACKET := 320   # 8000 * 20ms * 2
 const VOICE_MAX_FIFO_SAMPLES := 4800    # 0.6s @ 8k，防延迟堆积
 const VOICE_SPEAKER_TIMEOUT_US := 3000000
-const VOICE_VAD_MIN_THRESHOLD := 0.0035
-const VOICE_VAD_NOISE_FLOOR_INIT := 0.0015
+const VOICE_VAD_MIN_THRESHOLD := 0.010       # 抬高门限：实测空房间麦克风底噪 RMS 约 0.009–0.021，旧值 0.0035 会让开麦一直发噪声
+const VOICE_VAD_NOISE_FLOOR_INIT := 0.004
+const VOICE_VAD_NOISE_MULT := 2.0
 const VOICE_VAD_HANGOVER_PACKETS := 5
-const VOICE_ECHO_GUARD_US := 400000   # 0.4s：远端语音播放期间/结束后 & 自己刚发过语音时，回声过滤暂停收发
+const VOICE_ECHO_GUARD_US := 350000   # 0.35s：远端语音播放期间/结束后暂停发麦；不再按“自己刚发过”屏蔽接收
+const VOICE_CAPTURE_WARMUP_SKIP_US := 100000   # 采集测速：先跳过启动前 100ms
+const VOICE_CAPTURE_WARMUP_MEASURE_US := 300000  # 再采样 300ms 真实帧率（约 0.4s 后开始发送，之后一直用测得的速率）
+const VOICE_MIC_VOL_MIN := 0.0
+const VOICE_MIC_VOL_MAX := 2.0
+const VOICE_MIC_VOL_DEFAULT := 1.0
+const VOICE_RADIO_VOL_MIN := 0.0
+const VOICE_RADIO_VOL_MAX := 2.0
+const VOICE_RADIO_VOL_DEFAULT := 1.0
 const VOICE_BTN_WIDTH := 128.0
 const VOICE_BTN_HEIGHT := 38.0
 
@@ -70,6 +79,8 @@ var _voice_default_channel: int = VOICE_STATE_ALL
 var _voice_mic_default_on: bool = false
 var _voice_listen_default_on: bool = true
 var _voice_echo_filter: bool = true
+var _voice_mic_volume: float = VOICE_MIC_VOL_DEFAULT
+var _voice_radio_volume: float = VOICE_RADIO_VOL_DEFAULT
 var _mic_state: int = VOICE_STATE_OFF
 var _listen_state: int = VOICE_STATE_OFF
 var _room_sig := ""
@@ -88,6 +99,11 @@ var _vad_hangover := 0
 var _vad_noise_floor: float = VOICE_VAD_NOISE_FLOOR_INIT
 var _voice_echo_guard_until_us := 0
 var _voice_last_tx_us := 0
+var _voice_capture_rate_est := 0.0   # 实测采集帧率（frames/s）；游戏 0.72.6 WASAPI 实测 get_mix_rate()=48000 但 AudioEffectCapture 实际约 190000 帧/s，按 48000 重采样会把声音加速约 4 倍
+var _voice_capture_warm_t0_us := 0
+var _voice_capture_measure_t0_us := 0
+var _voice_capture_measure_frames := 0
+var _voice_capture_warm_frames := PackedVector2Array()
 var _speakers: Dictionary = {}
 var _voice_btn_box: VBoxContainer
 var _voice_mic_btn: Button
@@ -98,6 +114,10 @@ var _voice_default_channel_opt: OptionButton
 var _voice_mic_default_cb: CheckBox
 var _voice_listen_default_cb: CheckBox
 var _voice_echo_filter_cb: CheckBox
+var _voice_mic_volume_slider: HSlider
+var _voice_mic_volume_label: Label
+var _voice_radio_volume_slider: HSlider
+var _voice_radio_volume_label: Label
 
 
 func apply(_mod_root: String) -> void:
@@ -152,12 +172,18 @@ func reset() -> void:
 	_voice_mic_default_cb = null
 	_voice_listen_default_cb = null
 	_voice_echo_filter_cb = null
+	_voice_mic_volume_slider = null
+	_voice_mic_volume_label = null
+	_voice_radio_volume_slider = null
+	_voice_radio_volume_label = null
 	_danmaku_mode = false
 	_danmaku_alpha = 0.10
 	_voice_default_channel = VOICE_STATE_ALL
 	_voice_mic_default_on = false
 	_voice_listen_default_on = true
 	_voice_echo_filter = true
+	_voice_mic_volume = VOICE_MIC_VOL_DEFAULT
+	_voice_radio_volume = VOICE_RADIO_VOL_DEFAULT
 	_voice_echo_guard_until_us = 0
 	_voice_last_tx_us = 0
 	_twemoji = null
@@ -188,6 +214,8 @@ func _load_config() -> void:
 	_voice_mic_default_on = false
 	_voice_listen_default_on = true
 	_voice_echo_filter = true
+	_voice_mic_volume = VOICE_MIC_VOL_DEFAULT
+	_voice_radio_volume = VOICE_RADIO_VOL_DEFAULT
 	if not FileAccess.file_exists(CONFIG_PATH):
 		return
 	var f := FileAccess.open(CONFIG_PATH, FileAccess.READ)
@@ -204,6 +232,8 @@ func _load_config() -> void:
 		_voice_mic_default_on = bool(data.get("voice_mic_default_on", false))
 		_voice_listen_default_on = bool(data.get("voice_listen_default_on", true))
 		_voice_echo_filter = bool(data.get("voice_echo_filter", true))
+		_voice_mic_volume = clampf(float(data.get("voice_mic_volume", VOICE_MIC_VOL_DEFAULT)), VOICE_MIC_VOL_MIN, VOICE_MIC_VOL_MAX)
+		_voice_radio_volume = clampf(float(data.get("voice_radio_volume", VOICE_RADIO_VOL_DEFAULT)), VOICE_RADIO_VOL_MIN, VOICE_RADIO_VOL_MAX)
 
 
 func _save_config() -> void:
@@ -217,6 +247,8 @@ func _save_config() -> void:
 		"voice_mic_default_on": _voice_mic_default_on,
 		"voice_listen_default_on": _voice_listen_default_on,
 		"voice_echo_filter": _voice_echo_filter,
+		"voice_mic_volume": _voice_mic_volume,
+		"voice_radio_volume": _voice_radio_volume,
 	}, "\t"))
 	f.close()
 
@@ -333,12 +365,74 @@ func _build_voice_settings(page: Node) -> void:
 	_voice_settings_nodes.append(listen_cb)
 	_voice_listen_default_cb = listen_cb
 
+	# 麦克风音量（拾音增益，实时生效，只影响发给别人的语音；不影响本地监听——本机采集总线始终静音）
+	var mrow := HBoxContainer.new()
+	mrow.name = "BetterChat_VoiceMicVolumeRow"
+	mrow.add_theme_constant_override("separation", 10)
+	page.add_child(mrow)
+	_voice_settings_nodes.append(mrow)
+	var mlab := Label.new()
+	mlab.add_theme_font_size_override("font_size", 17)
+	mlab.custom_minimum_size = Vector2(200, 0)
+	mrow.add_child(mlab)
+	_voice_mic_volume_label = mlab
+	var msl := HSlider.new()
+	msl.name = "BetterChat_VoiceMicVolume"
+	msl.min_value = VOICE_MIC_VOL_MIN
+	msl.max_value = VOICE_MIC_VOL_MAX
+	msl.step = 0.05
+	msl.value = _voice_mic_volume
+	msl.focus_mode = Control.FOCUS_NONE
+	msl.custom_minimum_size = Vector2(260, 32)
+	msl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	msl.tooltip_text = "调节你说话发给别人的音量：0% 静音 ~ 100% 原始 ~ 200% 放大（默认 100%）。实时生效并保存；对方听不清可调高，破音/底噪大就调低。"
+	msl.value_changed.connect(_on_voice_mic_volume_changed)
+	mrow.add_child(msl)
+	_voice_mic_volume_slider = msl
+	var mhint := Label.new()
+	mhint.text = "0%–200%（默认 100%；发给别人的增益）"
+	mhint.add_theme_font_size_override("font_size", 14)
+	mhint.modulate = Color(1, 1, 1, 0.6)
+	mrow.add_child(mhint)
+	_on_voice_mic_volume_changed(_voice_mic_volume)
+
+	# 收音器（收音机）音量：听别人语音的播放增益，实时生效
+	var rrow := HBoxContainer.new()
+	rrow.name = "BetterChat_VoiceRadioVolumeRow"
+	rrow.add_theme_constant_override("separation", 10)
+	page.add_child(rrow)
+	_voice_settings_nodes.append(rrow)
+	var rlab := Label.new()
+	rlab.add_theme_font_size_override("font_size", 17)
+	rlab.custom_minimum_size = Vector2(200, 0)
+	rrow.add_child(rlab)
+	_voice_radio_volume_label = rlab
+	var rsl := HSlider.new()
+	rsl.name = "BetterChat_VoiceRadioVolume"
+	rsl.min_value = VOICE_RADIO_VOL_MIN
+	rsl.max_value = VOICE_RADIO_VOL_MAX
+	rsl.step = 0.05
+	rsl.value = _voice_radio_volume
+	rsl.focus_mode = Control.FOCUS_NONE
+	rsl.custom_minimum_size = Vector2(260, 32)
+	rsl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	rsl.tooltip_text = "调节你听别人语音的音量（收音器/收音机音量）：0% 静音 ~ 100% 原始 ~ 200% 放大（默认 100%）。实时生效并保存；不影响游戏音效和你的麦克风。"
+	rsl.value_changed.connect(_on_voice_radio_volume_changed)
+	rrow.add_child(rsl)
+	_voice_radio_volume_slider = rsl
+	var rhint := Label.new()
+	rhint.text = "0%–200%（默认 100%；听别人的增益）"
+	rhint.add_theme_font_size_override("font_size", 14)
+	rhint.modulate = Color(1, 1, 1, 0.6)
+	rrow.add_child(rhint)
+	_on_voice_radio_volume_changed(_voice_radio_volume)
+
 	var echo_cb := CheckBox.new()
 	echo_cb.name = "BetterChat_VoiceEchoFilter"
 	echo_cb.text = "回声过滤（外放防回授，默认开启）"
 	echo_cb.focus_mode = Control.FOCUS_NONE
 	echo_cb.add_theme_font_size_override("font_size", 17)
-	echo_cb.tooltip_text = "默认开启：正在播放别人的语音期间及结束后约 0.4 秒内，暂停发送你的麦克风；你自己说话期间及结束后约 0.4 秒内，也不播放别人的语音——防止外放时把自己的声音回灌给对方/自己。代价：双方同时说话时像对讲机一样轮流；戴耳机想同时说话可关闭。"
+	echo_cb.tooltip_text = "默认开启：正在播放别人的语音期间及结束后约 0.35 秒内，暂停发送你的麦克风，防止外放时把扬声器里的对方语音再录回去；不会再按“自己刚发过”来屏蔽你收听别人的语音。戴耳机想同时说话/开麦常开可关闭；外放建议保持开启。"
 	echo_cb.button_pressed = _voice_echo_filter
 	echo_cb.toggled.connect(_on_voice_echo_filter_toggled)
 	page.add_child(echo_cb)
@@ -347,7 +441,7 @@ func _build_voice_settings(page: Node) -> void:
 
 	var hint := Label.new()
 	hint.name = "BetterChat_VoiceHint"
-	hint.text = "每次进入新房间，麦克风和收音器都会恢复为：默认频道 + 上面的默认开/关。\n房间内点击快捷发言旁的两个按钮可临时切换：房间全员 → 仅队友 → 关。\n麦克风默认关；收音器默认开（房间全员）。这里的默认值改动对下一个进入的房间生效。\n回声过滤默认开启、实时生效：外放时听到别人说话会暂时停发你的麦克风，避免回声；戴耳机想同时说话可在上面关闭。"
+	hint.text = "每次进入新房间，麦克风和收音器都会恢复为：默认频道 + 上面的默认开/关。\n房间内点击快捷发言旁的两个按钮可临时切换：房间全员 → 仅队友 → 关。\n麦克风默认关；收音器默认开（房间全员）。这里的默认值改动对下一个进入的房间生效。\n麦克风音量 / 收音器音量（0%–200%，默认 100%）实时生效并保存；只影响语音，不动游戏音效。\n回声过滤默认开启、实时生效：外放时听到别人说话会暂时停发你的麦克风；戴耳机想同时说话可在上面关闭。"
 	hint.add_theme_font_size_override("font_size", 14)
 	hint.modulate = Color(1, 1, 1, 0.62)
 	hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -376,6 +470,20 @@ func _on_voice_echo_filter_toggled(on: bool) -> void:
 	if not on:
 		_voice_echo_guard_until_us = 0
 	_voice_refresh_buttons()
+	_save_config()
+
+
+func _on_voice_mic_volume_changed(value: float) -> void:
+	_voice_mic_volume = clampf(value, VOICE_MIC_VOL_MIN, VOICE_MIC_VOL_MAX)
+	if is_instance_valid(_voice_mic_volume_label):
+		_voice_mic_volume_label.text = "麦克风音量：%d%%" % int(round(_voice_mic_volume * 100.0))
+	_save_config()
+
+
+func _on_voice_radio_volume_changed(value: float) -> void:
+	_voice_radio_volume = clampf(value, VOICE_RADIO_VOL_MIN, VOICE_RADIO_VOL_MAX)
+	if is_instance_valid(_voice_radio_volume_label):
+		_voice_radio_volume_label.text = "收音器音量：%d%%" % int(round(_voice_radio_volume * 100.0))
 	_save_config()
 
 
@@ -1160,6 +1268,14 @@ func _voice_ensure_audio_buses() -> bool:
 	return _capture_effect != null and is_instance_valid(_capture_effect)
 
 
+func _voice_reset_capture_rate() -> void:
+	_voice_capture_rate_est = 0.0
+	_voice_capture_warm_t0_us = 0
+	_voice_capture_measure_t0_us = 0
+	_voice_capture_measure_frames = 0
+	_voice_capture_warm_frames = PackedVector2Array()
+
+
 func _voice_start_capture() -> void:
 	if _voice_codec == null or _mic_state == VOICE_STATE_OFF or not _voice_backend_supported():
 		return
@@ -1176,6 +1292,7 @@ func _voice_start_capture() -> void:
 	if AudioServer.has_method("set_input_device_active"):
 		AudioServer.set_input_device_active(true)
 	_capture_effect.clear_buffer()
+	_voice_reset_capture_rate()
 	_voice_codec.reset_all()
 	_pcm_accum = PackedFloat32Array()
 	_vad_active = false
@@ -1192,6 +1309,7 @@ func _voice_stop_capture() -> void:
 		AudioServer.set_input_device_active(false)
 	if _capture_effect != null and is_instance_valid(_capture_effect):
 		_capture_effect.clear_buffer()
+	_voice_reset_capture_rate()
 	_pcm_accum = PackedFloat32Array()
 
 
@@ -1210,8 +1328,32 @@ func _voice_process_capture() -> void:
 	var frames: PackedVector2Array = _capture_effect.get_buffer(avail)
 	if frames.is_empty():
 		return
-	var rate: float = AudioServer.get_mix_rate()
-	var samples: PackedFloat32Array = _voice_codec.append_capture(frames, rate)
+	var now_us: int = Time.get_ticks_usec()
+	var samples: PackedFloat32Array = PackedFloat32Array()
+	# 关键修复：不能拿 AudioServer.get_mix_rate() 当采集实际帧率。
+	# 游戏 0.72.6 WASAPI 实测 get_mix_rate()/get_input_mix_rate() 都是 48000，但 AudioStreamMicrophone+AudioEffectCapture
+	# 每帧实际给约 190000 帧/秒；按 48000 做重采样会把语音发成约 4 倍速（对方听到的就是又尖又快的“嘀嘀嘀”电流/机器人声）。
+	# 这里先缓存启动后约 0.4 秒的真实采集帧，按“帧数 / 真实时间”测出本机实际帧率，再用它重采样；之后一直沿用。
+	if _voice_capture_rate_est <= 0.0:
+		if _voice_capture_warm_t0_us == 0:
+			_voice_capture_warm_t0_us = now_us
+		_voice_capture_warm_frames.append_array(frames)
+		if _voice_capture_measure_t0_us == 0:
+			if now_us - _voice_capture_warm_t0_us >= VOICE_CAPTURE_WARMUP_SKIP_US:
+				_voice_capture_measure_t0_us = now_us
+				_voice_capture_measure_frames = frames.size()
+			return
+		_voice_capture_measure_frames += frames.size()
+		var measure_us: int = now_us - _voice_capture_measure_t0_us
+		if measure_us < VOICE_CAPTURE_WARMUP_MEASURE_US:
+			return
+		var measured: float = float(_voice_capture_measure_frames) / (float(measure_us) / 1000000.0)
+		_voice_capture_rate_est = clampf(measured, 8000.0, 384000.0)
+		print(MOD_TAG, " 语音采集实测帧率 ", int(round(_voice_capture_rate_est)), " 帧/秒（引擎报告 ", int(round(AudioServer.get_mix_rate())), " 帧/秒）")
+		samples = _voice_codec.append_capture(_voice_capture_warm_frames, _voice_capture_rate_est)
+		_voice_capture_warm_frames = PackedVector2Array()
+	else:
+		samples = _voice_codec.append_capture(frames, _voice_capture_rate_est)
 	if samples.is_empty():
 		return
 	_pcm_accum.append_array(samples)
@@ -1238,18 +1380,20 @@ func _voice_send_chunk(chunk: PackedFloat32Array) -> void:
 func _voice_build_packet(chunk: PackedFloat32Array) -> Dictionary:
 	if _voice_codec == null or chunk.size() != VOICE_SAMPLES_PER_PACKET:
 		return {}
-	# 回声过滤（外放防回授）：远端语音正在播放/刚播完 0.4s 内，不发送本机采集到的声音，
+	# 回声过滤（外放防回授）：远端语音正在播放/刚播完约 0.35s 内，不发送本机采集到的声音，
 	# 否则麦克风会把扬声器里的对方语音（以及回灌回来的自己声音）再发回去形成回声。
 	if _voice_echo_filter and Time.get_ticks_usec() < _voice_echo_guard_until_us:
 		_vad_active = false
 		_vad_hangover = 0
 		return {}
-	# 能量门限（自动开麦模式下的静音省流）：安静时不发包，不占网络/不占对端 CPU
+	# 能量门限（自动开麦模式下的静音省流）：安静/底噪时不发包，不占网络/不占对端 CPU。
+	# 1.2.3：旧门限 0.0035 低于实测环境底噪（空房间约 0.009–0.021），开麦会一直发噪声，
+	# 既浪费流量又会和回声过滤互相锁死；现在抬高门限并让底噪在非语音能量下持续学习。
 	var energy := 0.0
 	for i in chunk.size():
 		energy += chunk[i] * chunk[i]
 	energy = sqrt(energy / float(chunk.size()))
-	var threshold: float = maxf(VOICE_VAD_MIN_THRESHOLD, _vad_noise_floor * 2.8)
+	var threshold: float = maxf(VOICE_VAD_MIN_THRESHOLD, _vad_noise_floor * VOICE_VAD_NOISE_MULT)
 	if energy >= threshold:
 		_vad_active = true
 		_vad_hangover = VOICE_VAD_HANGOVER_PACKETS
@@ -1257,12 +1401,23 @@ func _voice_build_packet(chunk: PackedFloat32Array) -> Dictionary:
 		_vad_hangover -= 1
 	else:
 		_vad_active = false
+	# 噪声底噪学习：只有“未激活”或“中等能量（不是明显大声说话）”才更新，避免把正常说话学成底噪。
+	if not _vad_active or energy < 0.04:
+		_vad_noise_floor = lerpf(_vad_noise_floor, clampf(energy, 0.0, 0.03), 0.08 if _vad_active else 0.12)
 	if not _vad_active:
-		_vad_noise_floor = lerpf(_vad_noise_floor, clampf(energy, 0.0, 0.03), 0.05)
 		return {}
-	if energy < _vad_noise_floor * 1.5:
-		_vad_noise_floor = lerpf(_vad_noise_floor, energy, 0.01)
-	var pcm: PackedInt32Array = _voice_codec.floats_to_pcm16(chunk)
+	# 麦克风音量（0–200%）：在 VAD 判定之后只放大/缩小要编码的语音，不影响门限灵敏度；
+	# 0% 等于不发语音。增益在本地编码前应用，只改变发给别人的音量。
+	var gain: float = _voice_mic_volume
+	if gain <= 0.0001:
+		return {}
+	var out_chunk: PackedFloat32Array = chunk
+	if absf(gain - 1.0) > 0.001:
+		out_chunk = PackedFloat32Array()
+		out_chunk.resize(chunk.size())
+		for i in chunk.size():
+			out_chunk[i] = clampf(chunk[i] * gain, -1.0, 1.0)
+	var pcm: PackedInt32Array = _voice_codec.floats_to_pcm16(out_chunk)
 	var payload: PackedByteArray = _voice_codec.encode_packet(pcm)
 	var scope := VOICE_SCOPE_ALL if _mic_state == VOICE_STATE_ALL else VOICE_SCOPE_TEAM
 	return {
@@ -1284,10 +1439,9 @@ func _voice_handle_packet(packet: Dictionary) -> void:
 		return
 	if _voice_codec == null:
 		return
-	# 回声过滤（接收侧）：自己正在说话/刚说完 0.4s 内不播放别人的语音，
-	# 避免外放时听到经由别人麦克风回灌的自己的声音（对旧版客户端也有效）。
-	if _voice_echo_filter and _mic_state != VOICE_STATE_OFF and _voice_last_tx_us > 0 and Time.get_ticks_usec() - _voice_last_tx_us < VOICE_ECHO_GUARD_US:
-		return
+	# 1.2.3：不再在接收侧按“自己刚发过语音”丢弃远端包。
+	# 旧逻辑在双方都开麦时会互相丢包锁死：两边都在发→两边都收不到对方→收音器像坏了、只能听见自己/一片静音。
+	# 回声过滤只保留发送侧：听到别人语音（播放）期间暂停自己的麦克风，避免外放声学回授。
 	if str(packet.get("type", "")) != VOICE_TYPE:
 		return
 	var ver = packet.get("v", 0)
@@ -1461,7 +1615,7 @@ func _voice_process_speakers() -> void:
 				var fifo: PackedFloat32Array = st["fifo"]
 				var have: int = mini(n, fifo.size())
 				for i in have:
-					var v: float = clampf(fifo[i], -1.0, 1.0)
+					var v: float = clampf(fifo[i] * _voice_radio_volume, -1.0, 1.0)
 					frames[i] = Vector2(v, v)
 				for i in range(have, n):
 					frames[i] = Vector2.ZERO
