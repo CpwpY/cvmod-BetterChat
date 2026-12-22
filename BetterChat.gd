@@ -41,6 +41,7 @@ const VOICE_VAD_NOISE_FLOOR_INIT := 0.004
 const VOICE_VAD_NOISE_MULT := 2.0
 const VOICE_VAD_HANGOVER_PACKETS := 5
 const VOICE_ECHO_GUARD_US := 350000   # 0.35s：远端语音播放期间/结束后暂停发麦；不再按“自己刚发过”屏蔽接收
+const VOICE_GAP_TIMEOUT_US := 80000   # 乱序/丢包缺口等待上限：无后续新包时也必须由播放循环按时补齐
 const VOICE_CAPTURE_WARMUP_SKIP_US := 100000   # 采集测速：先跳过启动前 100ms
 const VOICE_CAPTURE_WARMUP_MEASURE_US := 300000  # 再采样 300ms 真实帧率（约 0.4s 后开始发送，之后一直用测得的速率）
 const VOICE_MIC_VOL_MIN := 0.0
@@ -118,6 +119,11 @@ var _voice_mic_volume_slider: HSlider
 var _voice_mic_volume_label: Label
 var _voice_radio_volume_slider: HSlider
 var _voice_radio_volume_label: Label
+var _exit_hook_btn: Button = null
+var _exit_btn_orig := Callable()
+var _exit_in_progress := false
+var _auto_accept_overridden := false
+var _prev_auto_accept_quit := true
 
 
 func apply(_mod_root: String) -> void:
@@ -131,9 +137,11 @@ func apply(_mod_root: String) -> void:
 	_voice_connect_transport()
 	_ensure_hooked()
 	_ensure_settings_control()
+	_ensure_exit_hooks()
 
 
 func reset() -> void:
+	_clear_exit_hooks()
 	_booted = false
 	_voice_shutdown()
 	set_process(false)
@@ -190,6 +198,113 @@ func reset() -> void:
 	_noto = null
 
 
+func _ensure_exit_hooks() -> void:
+	if not is_inside_tree():
+		return
+	# 以本 mod 接管关闭流程：先停麦克风/播放，等引擎音频线程收回资源后再退出。
+	# 直接带着活动的 AudioStreamMicrophone 让 SceneTree.quit() 退出，在 Godot 4.6 WASAPI 上实测
+	# 必现 0xC0000005（无 mod、裸麦克风也一样）；停止采集后必须再经过至少 1 个完整帧再退出才安全。
+	var win := get_window()
+	if win != null and not win.close_requested.is_connected(_on_window_close_requested):
+		win.close_requested.connect(_on_window_close_requested)
+	if not _auto_accept_overridden:
+		_prev_auto_accept_quit = get_tree().auto_accept_quit
+		get_tree().auto_accept_quit = false
+		_auto_accept_overridden = true
+	# 游戏主界面(Home)的「退出」按钮直接调 get_tree().quit()，不走 close_requested。
+	# 只有 Home 下的退出才真退出（暂停 Menu 下同名按钮只是回标题，不能碰）。
+	if not is_instance_valid(_exit_hook_btn):
+		_exit_hook_btn = null
+		_exit_btn_orig = Callable()
+	elif _exit_hook_btn.pressed.is_connected(_on_home_exit_pressed):
+		return
+	for cand in get_tree().root.find_children("退出", "Button", true, false):
+		if not _is_under_home(cand):
+			continue
+		var btn := cand as Button
+		if btn == null or btn.pressed.is_connected(_on_home_exit_pressed):
+			continue
+		var orig := Callable()
+		for cn in btn.pressed.get_connections():
+			var cb: Callable = cn.get("callable")
+			if cb.get_object() != self and str(cb.get_method()) == "_on_退出_pressed":
+				orig = cb
+				break
+		if orig.is_valid():
+			# 把 Home 原来的同步 quit 回调换到我们身后：先安全停音、等两帧，再调用原回调退出。
+			btn.pressed.disconnect(orig)
+			btn.pressed.connect(_on_home_exit_pressed)
+			_exit_hook_btn = btn
+			_exit_btn_orig = orig
+			break
+
+
+func _is_under_home(n: Node) -> bool:
+	var p := n.get_parent()
+	while p != null:
+		var scr = p.get_script()
+		if scr != null and str(scr.resource_path).ends_with("/home.gd"):
+			return true
+		p = p.get_parent()
+	return false
+
+
+func _clear_exit_hooks() -> void:
+	if is_inside_tree():
+		var win := get_window()
+		if win != null and win.close_requested.is_connected(_on_window_close_requested):
+			win.close_requested.disconnect(_on_window_close_requested)
+		if _auto_accept_overridden:
+			get_tree().auto_accept_quit = _prev_auto_accept_quit
+			_auto_accept_overridden = false
+	if is_instance_valid(_exit_hook_btn):
+		if _exit_hook_btn.pressed.is_connected(_on_home_exit_pressed):
+			_exit_hook_btn.pressed.disconnect(_on_home_exit_pressed)
+		if _exit_btn_orig.is_valid() and not _exit_hook_btn.pressed.is_connected(_exit_btn_orig):
+			_exit_hook_btn.pressed.connect(_exit_btn_orig)
+	_exit_hook_btn = null
+	_exit_btn_orig = Callable()
+	_exit_in_progress = false
+
+
+func _on_window_close_requested() -> void:
+	if _exit_in_progress:
+		return
+	_exit_in_progress = true
+	await _shutdown_audio_for_quit()
+	if is_inside_tree():
+		get_tree().quit()
+
+
+func _on_home_exit_pressed() -> void:
+	if _exit_in_progress:
+		return
+	_exit_in_progress = true
+	await _shutdown_audio_for_quit()
+	if _exit_btn_orig.is_valid():
+		_exit_btn_orig.call()
+	elif is_inside_tree():
+		get_tree().quit()
+
+
+func _shutdown_audio_for_quit() -> void:
+	# 退出前仍有活动的麦克风采集（或远端播放）时，先优雅停采/停播并移除自建总线；
+	# 关键是之后必须让出至少一个完整帧（实测立刻 quit 仍崩，等 1~2 帧后稳定 exit 0）。
+	if _voice_input_enabled or is_instance_valid(_mic_player) or not _speakers.is_empty():
+		_voice_cleanup_audio()
+		_mic_state = VOICE_STATE_OFF
+		_listen_state = VOICE_STATE_OFF
+		_voice_last_tx_us = 0
+		_voice_echo_guard_until_us = 0
+		_pcm_accum = PackedFloat32Array()
+		_vad_active = false
+		_vad_hangover = 0
+	if is_inside_tree():
+		await get_tree().process_frame
+		if is_inside_tree():
+			await get_tree().process_frame
+
+
 func _process(delta: float) -> void:
 	if not _booted:
 		return
@@ -201,6 +316,7 @@ func _process(delta: float) -> void:
 	_ensure_hooked()
 	_ensure_settings_control()
 	_voice_ensure_buttons()
+	_ensure_exit_hooks()
 	if _danmaku_mode:
 		_ensure_danmaku_layer()
 
@@ -482,6 +598,9 @@ func _on_voice_mic_volume_changed(value: float) -> void:
 
 func _on_voice_radio_volume_changed(value: float) -> void:
 	_voice_radio_volume = clampf(value, VOICE_RADIO_VOL_MIN, VOICE_RADIO_VOL_MAX)
+	if _voice_radio_volume <= 0.0001:
+		# 收音器 0% 时远端帧全为静音，不应再保留回声保护而压住本机麦克风。
+		_voice_echo_guard_until_us = 0
 	if is_instance_valid(_voice_radio_volume_label):
 		_voice_radio_volume_label.text = "收音器音量：%d%%" % int(round(_voice_radio_volume * 100.0))
 	_save_config()
@@ -1037,6 +1156,8 @@ func _voice_request_mic_on() -> void:
 
 
 func _voice_on_mic_pressed() -> void:
+	if _voice_has_open_modal():
+		return
 	if not _voice_can_use():
 		return
 	var prev := _mic_state
@@ -1057,6 +1178,8 @@ func _voice_on_mic_pressed() -> void:
 
 
 func _voice_on_listen_pressed() -> void:
+	if _voice_has_open_modal():
+		return
 	if not _voice_can_use():
 		return
 	_listen_state = (_listen_state + 1) % VOICE_STATE_COUNT
@@ -1185,6 +1308,28 @@ func _voice_ensure_buttons() -> void:
 	_voice_refresh_buttons()
 
 
+func _voice_has_open_modal() -> bool:
+	# 0.72.10 的模态（ShowMessage mouse=true / UpdatePanel）会在 message_control 里注册 cv_modal_overlay
+	# 并把 message_control.mouse_filter 设为 STOP。BetterChat_VoiceButtons 是同一父级下的兄弟子控件、
+	# 又位于弹窗矩形之外，引擎仍会把点击投递给它；检测到真正模态时把语音按钮隐藏，避免绕过模态。
+	if not is_instance_valid(_voice_btn_box):
+		return false
+	var p := _voice_btn_box.get_parent()
+	if p == null or not is_instance_valid(p) or not (p is Control):
+		return false
+	if (p as Control).mouse_filter != Control.MOUSE_FILTER_STOP:
+		return false
+	for c in p.get_children():
+		if c == _voice_btn_box or not (c is Control):
+			continue
+		var ctl := c as Control
+		if ctl.is_queued_for_deletion() or not ctl.visible or not ctl.is_visible_in_tree():
+			continue
+		if ctl.is_in_group("cv_modal_overlay"):
+			return true
+	return false
+
+
 func _voice_update_buttons_layout() -> void:
 	if not is_instance_valid(_voice_btn_box):
 		_voice_ensure_buttons()
@@ -1196,6 +1341,9 @@ func _voice_update_buttons_layout() -> void:
 		return
 	var fb := _voice_get_fast_box()
 	if fb == null or not is_instance_valid(fb) or not fb.is_visible_in_tree():
+		_voice_btn_box.visible = false
+		return
+	if _voice_has_open_modal():
 		_voice_btn_box.visible = false
 		return
 	_voice_btn_box.visible = true
@@ -1484,7 +1632,11 @@ func _voice_push_speaker(speaker: int, samples: PackedFloat32Array, seq: int) ->
 		_speakers[speaker] = st
 	var now_us: int = Time.get_ticks_usec()
 	st["last_rx_us"] = now_us
-	_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
+	# 只有收音器实际有声（音量>0）时才需要发送侧回声保护。收音器 0% 时远端帧全为静音，
+	# 不会再产生声学回授；若仍设 guard，会在别人说话时无故把本机麦克风压掉约 0.35s。
+	if _voice_radio_volume > 0.0001:
+		_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
+	seq = seq & 0xFFFF
 	var next_seq: int = int(st["next_seq"])
 	if next_seq == -1:
 		next_seq = seq
@@ -1499,16 +1651,27 @@ func _voice_push_speaker(speaker: int, samples: PackedFloat32Array, seq: int) ->
 			_voice_append_pcm(st, ps)
 			next_seq = (next_seq + 1) & 0xFFFF
 		st["next_seq"] = next_seq
-		st["gap_since_us"] = 0
-	elif pending.size() < 8:
-		pending[seq] = samples
-		if int(st["gap_since_us"]) == 0:
+		# 连续补齐后若仍留下新的不连续未来包，保留/启动等待计时；否则清空缺口计时。
+		if pending.is_empty():
+			st["gap_since_us"] = 0
+		elif int(st["gap_since_us"]) == 0:
 			st["gap_since_us"] = now_us
-		# 丢包/乱序：等一小会儿（约 80ms）或积到 4 个未来包就跳过缺口
-		if now_us - int(st["gap_since_us"]) > 80000 or pending.size() >= 4:
-			_voice_skip_gap(st)
 	else:
-		_voice_skip_gap(st)
+		var ahead: int = (seq - next_seq) & 0xFFFF
+		if ahead >= 0x8000:
+			# 迟到/重复的旧包（序号落在 next_seq 之后）：直接丢弃；不能进 pending，
+			# 更不能在跳缺口时把 next_seq 回退去重播已经播过的音频。
+			pass
+		elif pending.size() < 8:
+			pending[seq] = samples
+			if int(st["gap_since_us"]) == 0:
+				st["gap_since_us"] = now_us
+			# 丢包/乱序：等约 80ms 或积到 4 个未来包就跳过缺口。
+			# 80ms 超时亦由 _voice_process_speakers 每帧检查，不再依赖“之后必须再有新包”。
+			if now_us - int(st["gap_since_us"]) > VOICE_GAP_TIMEOUT_US or pending.size() >= 4:
+				_voice_skip_gap(st)
+		else:
+			_voice_skip_gap(st)
 	# 防止缓冲越积越多：超过 0.6s 丢弃最旧的，保持低延迟
 	var fifo: PackedFloat32Array = st["fifo"]
 	if fifo.size() > VOICE_MAX_FIFO_SAMPLES:
@@ -1526,10 +1689,15 @@ func _voice_skip_gap(st: Dictionary) -> void:
 	var best_dist: int = 1 << 30
 	for k in pending.keys():
 		var dist: int = (int(k) - next_seq) & 0xFFFF
+		if dist == 0 or dist >= 0x8000:
+			continue
 		if dist < best_dist:
 			best_dist = dist
 			best_key = int(k)
 	if best_key == -1:
+		# 只剩陈旧/重复包：清空，绝不回退 next_seq。
+		pending.clear()
+		st["gap_since_us"] = 0
 		return
 	st["next_seq"] = best_key
 	while pending.has(int(st["next_seq"])):
@@ -1537,7 +1705,12 @@ func _voice_skip_gap(st: Dictionary) -> void:
 		pending.erase(int(st["next_seq"]))
 		_voice_append_pcm(st, ps)
 		st["next_seq"] = (int(st["next_seq"]) + 1) & 0xFFFF
-	st["gap_since_us"] = 0
+	# 丢掉落在新播放位置之后的陈旧/重复包；若还剩不连续的未来包，重新计等待时间。
+	for k in pending.keys():
+		var d: int = (int(k) - int(st["next_seq"])) & 0xFFFF
+		if d == 0 or d >= 0x8000:
+			pending.erase(k)
+	st["gap_since_us"] = 0 if pending.is_empty() else Time.get_ticks_usec()
 
 
 func _voice_append_pcm(st: Dictionary, samples: PackedFloat32Array) -> void:
@@ -1599,6 +1772,14 @@ func _voice_process_speakers() -> void:
 		if pb == null or not is_instance_valid(pb):
 			_voice_drop_speaker(speaker)
 			continue
+		# 缺口超时不能只在收到下一个包时检查：否则说完了只差/乱序的末尾 1~3 个包会一直滞留在
+		# pending 里，直到 3 秒超时整段说话人被丢弃。这里每帧按真实时间检查并补齐。
+		if not (st["pending"] as Dictionary).is_empty():
+			var gap_since: int = int(st["gap_since_us"])
+			if gap_since == 0:
+				st["gap_since_us"] = now_us
+			elif now_us - gap_since > VOICE_GAP_TIMEOUT_US:
+				_voice_skip_gap(st)
 		var next_push: int = int(st["next_push_us"])
 		if now_us - next_push > 250000:
 			next_push = now_us
@@ -1621,7 +1802,8 @@ func _voice_process_speakers() -> void:
 					frames[i] = Vector2.ZERO
 				if have > 0:
 					st["fifo"] = fifo.slice(have)
-					_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
+					if _voice_radio_volume > 0.0001:
+						_voice_echo_guard_until_us = maxi(_voice_echo_guard_until_us, now_us + VOICE_ECHO_GUARD_US)
 				if pb.has_method("push_buffer"):
 					pb.push_buffer(frames)
 			next_push += chunk_step_us
