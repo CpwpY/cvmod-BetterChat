@@ -1309,11 +1309,18 @@ func _voice_ensure_buttons() -> void:
 
 
 func _voice_has_open_modal() -> bool:
-	# 0.72.10 的模态（ShowMessage mouse=true / UpdatePanel）会在 message_control 里注册 cv_modal_overlay
-	# 并把 message_control.mouse_filter 设为 STOP。BetterChat_VoiceButtons 是同一父级下的兄弟子控件、
-	# 又位于弹窗矩形之外，引擎仍会把点击投递给它；检测到真正模态时把语音按钮隐藏，避免绕过模态。
+	# 0.73.0 的模态有两类：
+	#  1) ShowMessage mouse=true / UpdatePanel：在 message_control 注册 cv_modal_overlay 并把
+	#     message_control.mouse_filter 设为 STOP；语音按钮是同父级兄弟且可能在弹窗矩形外，需隐藏。
+	#  2) 新增 MatchSettingPanel（练习/开局界面的比赛设置）：z_index=80 的满屏 Control，不走
+	#     message_control 的模态组；同样视为模态，避免语音按钮显示在设置面板后方或继续响应。
 	if not is_instance_valid(_voice_btn_box):
 		return false
+	for n in GameCanvs.find_children("MatchSettingPanel", "Control", true, false):
+		if n is Control:
+			var panel_ctl := n as Control
+			if not panel_ctl.is_queued_for_deletion() and panel_ctl.visible and panel_ctl.is_visible_in_tree():
+				return true
 	var p := _voice_btn_box.get_parent()
 	if p == null or not is_instance_valid(p) or not (p is Control):
 		return false
