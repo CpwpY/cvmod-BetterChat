@@ -1,12 +1,33 @@
 # 聊天与语音（BetterChat）
 
-《赛博排球》聊天增强 Mod，作者 CPY。适配版本：**0.72.5 及以上**（语音需要 0.72.5 的麦克风权限与 `Microphone`；表情/弹幕 0.70+ 可用）。
+《赛博排球》聊天增强 Mod，作者 CPY。**适配版本：仅 0.73.0**（不再兼容/保证 0.72.x 及更早；语音需要 `Microphone` 与运行时音频输入；Android 首次开麦需麦克风权限）。
 
 三块功能，互不干扰，都可以单独用：
 
-1. **聊天表情修复**（0.70+）：手机没有 emoji 字体时，聊天区/输入框也能显示彩色 emoji。
+1. **聊天表情修复**：手机没有 emoji 字体时，聊天区/输入框也能显示彩色 emoji。
 2. **聊天弹幕**（可选，默认关）：玩家聊天消息额外以弹幕飘过，不透明度可调。
-3. **游戏内语音**（1.2.0 新增）：官方服务器 / 局域网房间里开麦聊天，开/关麦模式，不按住说话；**1.2.1 起默认开启回声过滤压外放回声；1.2.2 修复戴耳机也听到自己声音的本地监听泄漏；1.2.4 修复开麦退出异常退出、收音器 0% 误压本机麦克风、乱序尾包滞留/重复包重播、弹窗期间语音按钮可绕过模态**。
+3. **游戏内语音**（1.2.0 新增）：官方服务器 / 局域网房间里开麦聊天，开/关麦模式，不按住说话；**1.3.0 仅适配 0.73.0（本地化快捷发言/全局 tr、ShowMessage 新参数、新增比赛设置模态、托管房重连/回大厅）；1.2.4 修复开麦退出异常退出、收音器 0% 误压本机麦克风、乱序尾包滞留/重复包重播、弹窗期间语音按钮可绕过模态**。
+
+---
+
+## 1.3.0 仅 0.73.0 适配（2026-12-23）
+
+> 用户决定直接适配 0.73.0、不保留旧版兼容。1.3.0 在 1.2.4 基础上只做 0.73.0 适配；语音协议仍 `v:1`、配置 8 字段与默认值、各功能默认行为均不变。**旧版 0.72.x 不再支持，请勿混用旧客户端。**
+
+### 0.73.0 变化核对与适配
+
+- **默认快捷发言改为翻译键 `MsgQuickChat*` + 全局本地化**：BetterChat 从不对快捷发言原句做中文/`OK` 硬判，只读取聊天 Label 的 `玩家名 : 内容`（`player_message_label.gd:127` 格式未变，快捷按钮改为 `tr(message)`；默认 5 键 `MsgQuickChatMine/Nice/Attack/GotIt/Ok`）。实测真实 0.73.0：`FastMessageBox` 5 个子项 `message` 均为键；在 `zh_CN/en/ja/zh_TW` 下 5 句分别译成 `我的/好球/进攻/我来/OK`、`Mine/Nice/Spike/On it/OK`、`こっち/ナイス/アタック/任せて/OK`、`我的/好球/進攻/我來/OK`，逐句进入聊天并各自生成 1 条弹幕（共 5 条）；`MsgPlayerJoined/MsgPlayerLeft` 的本地化系统提示不产生弹幕。与 BetterQuickChat 2.2.2 无直接耦合：语音按钮仍挂在 `FastMessageBox` 外右侧、按实际父容器/实际尺寸计算位置，不修改快捷按钮、内容、颜色或过滤逻辑。
+- **`ShowMessage.show_message` 新可选参数**（`button_text=""`、`show_button=true`）：原 1–4 参调用兼容。BetterChat 的权限提示 `_voice_toast` 仍为 3 参（`mouse=true`、默认按钮文案/可见），正常作为模态；0.73 新 `mouse=false, show_button=false` 的 toast（如 `MsgHostReconnected`）不会把 `message_control.mouse_filter` 设为 STOP，`_voice_has_open_modal()` 继续要求 STOP+可见模态节点，因此**非模态 toast 不隐藏语音按钮、也不影响点击**；0.73 托管房重连提示 `ShowMessage(..., true, tr("UiReturnLobby"))` 仍入 `cv_modal_overlay` 且 STOP，被正确识别为模态。实测：返回大厅按钮文案/可见正确、关闭后 `mouse_filter=IGNORE`、语音按钮恢复可点。
+- **新增 `MatchSettingPanel` 比赛设置模态 → 本版唯一代码适配**：0.73 的练习/开局设置面板是 `z_index=80` 的满屏 `Control`，**不走** `message_control`/`cv_modal_overlay`。1.3.0 的 `_voice_has_open_modal()` 额外检测 `GameCanvs` 子树中可见、未释放的 `MatchSettingPanel`：为真时隐藏 `BetterChat_VoiceButtons` 且麦克风/收音按钮回调直接忽略；面板关闭后自动恢复。实测：面板打开时语音框不可见、真实点击原坐标不切换；关闭后恢复显示/点击。`setting.gd` 与 0.73 字节相同（`setting.tscn` 只改文案键），`setting_dic["显示"]/["操作"]` 仍按原名索引，显示页语音控件 10 个正常挂载；新 MatchSettings 面板与旧设置页互不挤占。
+- **托管房房主断线重连 / `dissolve` / authority 变化**：`Client.sync_data_received`、`ServerProcessor.message_receive`、`Net.send/backend`、`Local.is_hosting`、`Microphone/AudioServer` 仍在（ServerProcessor/Microphone/SoundManager 字节未变；Net/Local/Client 主要是 tr、重启新 peer、重连与可选 `dissolve`）。BetterChat 语音签名 `backend|roomid|roominfo` 在 `Net.is_online()` 变 false 时立即清空 → 停采/停播放器、清 FIFO/回声 guard、状态归 OFF、按钮隐藏；重连恢复在线/房间签名后按默认配置重进（默认麦关、收音器房间全员），重连提示作为模态期间保持隐藏，提示关闭后恢复；重连失败/返回大厅→`Game.is_in_room=false/clear_room_data` 后签名保持空、无采集/播放/按钮残留。authority 改变只影响主持权，不改变 `Local.is_hosting`/语音后端判定；P2P 房主迁移时 `room_player_names/room_heroes` 仍为成员/队伍依据。**托管房真实服务端重连流程未在线实测，见下方未测项；以上为按 0.73 Client 状态字段在真实 0.73.0 运行时做的状态迁移模拟。**
+- **音频/麦克风权限**：0.73 `project.godot`（4.6/Forward Plus）、`MicrophonePermission.gd`、`SoundManager.gd` 与 0.72.10 字节相同，`/root/Microphone.ensure_permission()` 路径未变。真实 0.73.0 WASAPI 实测：独立裸麦 `481,280帧/2.5s=192,474.7帧/秒`（引擎仍报48000）；BetterChat 日志 `语音采集实测帧率 197,963 帧/秒`；3s 真采集窗发 39 包/1.56s 音频（ratio≈0.52，不暴走）；采集总线静音仍采、播放总线送 Master、自愈/关麦停采全部通过。
+- **退出与生命周期沿用 1.2.4 并在 0.73.0 复测**：Home 真实「退出」按钮钩子在 0.73 仍正确安装/复位/重装，活动麦点击退出 exit 0（0xC0000005 修复有效）；12 轮进房/开麦/远端播放/退房与 reset/re-apply 无节点/总线泄漏；乱序尾包/旧包重播/收音器0%回声保护/麦克风增益/VAD逻辑回归通过。
+
+### 1.3.0 实测摘要（真实 Steam 0.73.0，D 盘隔离 appdata）
+
+- 真实窗口+WASAPI：设置/滑块/回声过滤/`AutoUpDashOnJumpRelease` 仅操作页/ShowMessage/UpdatePanel/语音按钮/回声接收 `failures=0`；本地化兼容探针 `failures=0`；逻辑探针 `failures=0`；生命周期 `failures=0`；退出钩子真实活动麦 Home 退出 exit 0。
+- 真实 headless 局域网双实例（0.73.0）：host/guest 入房成功、host 发 90 包合成 440Hz，guest 收到 `speakers=[1]`、`rms≈0.195`、`seen_speakers=true`，功能正常；guest 进程退出码偶发 `0xC0000005` 沿用探针外挂捕获/headless退出的旧测试现象（host exit0，真 Home/系统关闭路径已由退出钩子单独验证）。
+- **未测**：官方服务器/托管房真实断线重连（无在线托管服/三进程拓扑）、Android 0.73.0 真机权限/音频路由/听感、真人多麦同时说话与回音主观听感、Steam 大厅语音（仍不支持）、新后排名额/比赛设置规则本身的玩法（BetterChat 仅适配 UI/房间状态，不改游戏规则）、BetterQuickChat 2.2.2 组合实机（无直接代码耦合）。
 
 ---
 
@@ -283,6 +304,6 @@
 |---|---|
 | 作品名 | 聊天与语音（BetterChat） |
 | 作者 | CPY |
-| 适配 | 0.72.5+（语音需 0.72.5+；表情/弹幕 0.70+） |
-| 版本 | 1.2.4（2026-12-23）：修复开麦退出异常退出、收音器0%误触发回声保护、乱序尾包滞留/重复旧包重播、模态期间语音按钮可点 |
-| 历史 | 1.2.3 实测采集帧率/接收侧回声修复/音量滑块；1.2.2 采集总线静音；1.2.1 回声过滤；1.2.0 游戏内语音；1.1.1 自定义弹幕不透明度；1.1.0 聊天弹幕；1.0.x 表情字体修复；完整记录见 `CHANGELOG.md` |
+| 适配 | **仅 0.73.0**（不再保证 0.72.x 及更早） |
+| 版本 | 1.3.0（2026-12-23）：仅 0.73.0 适配（翻译键快捷发言/全局 tr、ShowMessage 新参数、MatchSettingPanel 模态、托管房重连/回大厅）；保留 1.2.4 退出/回声/乱序/模态修复 |
+| 历史 | 1.2.4 退出崩溃/收音器0%回声/乱序尾包/模态按钮；1.2.3 实测采集帧率/接收侧回声修复/音量滑块；1.2.2 采集总线静音；1.2.1 回声过滤；1.2.0 游戏内语音；1.1.1 自定义弹幕不透明度；1.1.0 聊天弹幕；1.0.x 表情字体修复；完整记录见 `CHANGELOG.md` |
